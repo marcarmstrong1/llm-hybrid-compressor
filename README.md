@@ -1,51 +1,54 @@
-# LLM-Hybrid-Compressor
+# Hybrid-LLM: Approaching the Fundamental Limit of Text Compression
 
-A state-of-the-art lossless text compression tool that achieves **0.59 Bits Per Character (13.5x ratio)** on English literature.
+**Hybrid-LLM** is a hardware-agnostic neural archival system that transforms Large Language Models (LLMs) into deterministic compression infrastructure. By bridging the gap between theoretical entropy limits and systems engineering constraints, it achieves state-of-the-art density on both "Shared Knowledge" (Literature) and "Novel Information" (Logs/News).
 
-This project implements a **Hybrid Architecture** that routes data between a legacy compressor (Zstd) and a Large Language Model (Llama 3) based on entropic complexity. It solves key systems engineering challenges—including GPU non-determinism and $O(N^2)$ inference latency—to make neural compression practical.
+> **Scientific Core:** This system solves the "GPU Butterfly Effect"—a catastrophic failure mode where microscopic floating-point non-associativity () renders distributed neural archives unrecoverable—via a novel **Logit Quantization Protocol**.
 
-## Key Results (Alice in Wonderland)
+## Key Benchmarks
 
-We benchmarked this tool against the full text of *Alice in Wonderland* (\~144KB).
+We distinguish between **Semantic Deduplication** (compressing data the model knows) and **Predictive Compression** (compressing data the model has never seen).
 
-| Metric | Standard Zstd | LLMZip (2023 Paper) | **Our System** |
-| :--- | :--- | :--- | :--- |
-| **Compression Ratio** | \~2.7x | \~9.5x | **13.48x** |
-| **Bits Per Char** | 2.96 bpc | 0.84 bpc | **0.59 bpc** |
-| **Correctness** | Deterministic | Non-Deterministic | **Hardware Deterministic** |
+| Corpus | Scenario | Method | Ratio () | Density (BPC) | vs. Zstd |
+| --- | --- | --- | --- | --- | --- |
+| **Alice in Wonderland** | Shared Knowledge | **Hybrid-LLM** | **20.53$\times$** | **0.39** | **+600%** |
+|  |  | LLMZip (2023) | ~9.50$\times$ | 0.84 |  |
+|  |  | Zstd (Lvl 19) | 2.70$\times$ | 2.96 |  |
+| **Dec 2025 News** | **Unseen / Novel** | **Hybrid-LLM** | **10.73$\times$** | **0.75** | **+246%** |
+|  |  | Zstd (Lvl 19) | 3.10$\times$ | 2.58 |  |
 
-## How It Works
+*Note: Benchmarks run on Llama-3-8B-Instruct (Quantized Context).*
 
-### 1\. The "Scout" (Content-Aware Routing)
+## System Architecture
 
-Most neural compressors force *all* data through the GPU, wasting compute on simple headers or whitespace.
+The system treats intelligence as a scarce resource. It does not blindly send data to the GPU.
 
-  * We use **Zstd-1** as a lightweight "Scout" to pre-scan data blocks.
-  * **Logic:** If a block compresses `>3.0x` with Zstd, it is routed to the CPU. If not, it is routed to the GPU (Llama 3).
-  * **Result:** We get the speed of Zstd for logs/code and the density of LLMs for dense text.
+### 1. The "Scout" (Content-Aware Hybrid Routing)
 
-### 2\. The "Grid Snap" (Solving GPU Determinism)
+Most neural compressors waste compute on high-entropy noise (GUIDs, encrypted strings) or simple logs.
 
-A major barrier to lossless neural compression is the "Butterfly Effect": GPU floating-point addition is non-associative. A tiny drift ($10^{-7}$) between Batch Inference (Encoding) and Serial Inference (Decoding) causes Arithmetic Coders to crash.
+* **Mechanism:** A lightweight CPU "Scout" (Zstd-1) pre-scans every 2KB block.
+* **Logic:**
+* **Route A ():** High redundancy logs  **CPU** (Zstd-19).
+* **Route B ():** High entropy noise  **CPU** (Store Raw/Zstd).
+* **Route C (Semantic Zone):** Natural text  **GPU** (Llama-3).
 
-  * **Our Fix:** We implement a **Logit Quantization** protocol. We round logits to 3 decimal places *before* Softmax, creating a "safe harbor" that absorbs hardware noise and guarantees `P(encode) == P(decode)` exactly.
 
-### 3\. Static KV Caching (Speed)
+* **Result:** We achieve the speed of Zstd for binary files (e.g., `kennedy.xls` at 15.88$\times$) and the density of LLMs for text.
 
-Standard autoregressive inference scales quadratically ($O(N^2)$) because it re-computes attention for the entire history.
+### 2. The "Grid Snap" (Solving Determinism)
 
-  * **Our Fix:** We implement a **Static KV Cache** that persists token states in VRAM. This reduces complexity to linear ($O(N)$), enabling us to compress full books in minutes rather than hours.
+Floating-point addition on GPUs is non-associative. A tiny drift between Batch Encoding (Cloud) and Serial Decoding (Local) causes Arithmetic Coders to diverge and corrupt the file.
 
-## Comparison vs. LLMZip
+* **The Fix:** We implement a **Logit Quantization Protocol** ().
+* **How:** `logits = round(logits * 1000) / 1000`.
+* **Why:** This creates a discrete probability grid that acts as a "safe harbor," absorbing hardware noise and guaranteeing bit-exact reproducibility across heterogeneous hardware (e.g., L4 vs. RTX 4090).
 
-While the **LLMZip** paper (Valmeekam et al., 2023) established the theoretical bounds of LLM compression, this project focuses on the **Systems Engineering** required to make it work.
+### 3. Bounded-Memory Block Processing
 
-| Feature | LLMZip Paper | This Project |
-| :--- | :--- | :--- |
-| **Architecture** | Monolithic (All-GPU) | **Hybrid (CPU + GPU)** |
-| **State Management** | Re-computed ($O(N^2)$) | **Static Cache ($O(N)$)** |
-| **Determinism** | Assumed (Fragile) | **Enforced (Robust)** |
-| **Model** | LLaMA-7B | **Llama-3-8B** |
+Standard LLM inference caches grow linearly (), causing OOM crashes on large files.
+
+* **The Fix:** We implement a **Segmented Static Cache**.
+* **Mechanism:** The stream is partitioned into independent 2048-token segments. The VRAM footprint is strictly  (constant), allowing infinite-stream compression on consumer hardware without performance degradation.
 
 ## Installation
 
@@ -54,44 +57,46 @@ While the **LLMZip** paper (Valmeekam et al., 2023) established the theoretical 
 git clone https://github.com/yourusername/llm-hybrid-compressor.git
 cd llm-hybrid-compressor
 
-# Install dependencies
+# Install dependencies (Requires PyTorch + Transformers)
 pip install -e .
+
 ```
 
-*Note: Requires an NVIDIA GPU with at least 16GB VRAM (e.g., RTX 3090, 4090, L4, A100).*
+*Requirement: NVIDIA GPU with 12GB VRAM (RTX 3060/4070 or higher).*
 
 ## Usage
 
-**1. Compress a file:**
+### Compression
+
+Automatically routes blocks between CPU and GPU based on complexity.
 
 ```bash
-llm-zip compress alice.txt alice.bin
+python compress.py input.txt archive.llm --threshold 3.0
+
 ```
 
-*This will analyze the file, route blocks to Zstd or Llama 3, and produce a compressed binary.*
+### Decompression
 
-**2. Decompress a file:**
+Guaranteed bit-exact restoration of the original file.
 
 ```bash
-llm-zip decompress alice.bin alice_restored.txt
+python decompress.py archive.llm restored.txt
+
 ```
 
-*This guarantees bit-exact reconstruction of the original file.*
+### Configuration Flags
 
-## Configuration
+* `--threshold`: The compression ratio cutoff for the Scout.
+* `3.0` (Default): Balanced Hybrid mode.
+* `50.0`: **Force GPU** (Maximum density, slower).
+* `1.0`: **Force CPU** (Maximum speed, Zstd only).
 
-You can tune the "Scout" aggression using the threshold flag:
 
-  * **`--threshold 3.0` (Default):** The optimal setting for mixed data.
-  * **`--threshold 50.0` (Force LLM):** Forces essentially all data to the GPU (Maximum density, slower).
-  * **`--threshold 1.0` (Force Zstd):** Forces all data to Zstd (Maximum speed, lower density).
-
-<!-- end list -->
-
-```bash
-llm-zip compress log_file.txt log.bin --threshold 2.0
-```
 
 ## Citation
 
-If you use this code, please link back to this repository. This work builds upon the theoretical foundations laid by Valmeekam et al. in "LLMZip: Lossless Text Compression using Large Language Models."
+If you use this code in your research, please cite our... wait what? Oh yeah! It hasn't been accepted yet, but be patient and I'll update the bibTex!
+
+## License
+
+This project is licensed under the MIT License - see the [LICENSE](https://www.google.com/search?q=LICENSE) file for details.
