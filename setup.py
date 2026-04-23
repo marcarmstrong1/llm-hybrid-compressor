@@ -19,6 +19,6 @@ setup(
             'llm-zip=llm_compressor.cli:main',
         ],
     },
-    author="Your Name",
-    description="State-of-the-art Lossless Text Compression using Llama-3 and Hybrid Routing",
+    author="Marcus Armstrong",
+    description="Lossless Text Compression using Llama-3 and Hybrid Routing",
 )
