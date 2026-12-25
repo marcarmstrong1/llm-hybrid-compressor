@@ -1,0 +1,6 @@
+.venv/
+bench/data/
+bench/results/
+__pycache__/
+*.egg-info/
+*.llm
