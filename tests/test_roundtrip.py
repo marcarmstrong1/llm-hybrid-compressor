@@ -33,6 +33,9 @@ CASES = {
     "binary": bytes(rng.randrange(256) for _ in range(3000)),
 }
 TEXT_ONLY = {"binary"}  # hybrid-v1's API is str-only; binary input is a known limitation
+# Mixed content: text, a binary blob, then more text (exercises routing and run merging).
+CASES["mixed"] = (b"Plain English text about compression, routing and archives. " * 3
+                  + bytes(rng.randrange(256) for _ in range(2500)) + "caf\u00e9 \u2014 fin.\n".encode())
 
 
 @pytest.mark.parametrize("case", list(CASES))
@@ -49,11 +52,28 @@ def gpu_codec(request):
         pytest.skip("set RUN_GPU=1 to run GPU codecs")
     from gpu import claim_idle_gpu
     claim_idle_gpu()
+    if request.param in V2_VARIANTS:  # small model + small batch keeps the test quick
+        return GPU_CODECS["hybrid-v2"](
+            model=os.environ.get("V2_TEST_MODEL", "meta-llama/Llama-3.2-1B-Instruct"), batch=4,
+            **V2_VARIANTS[request.param])
     return GPU_CODECS[request.param]()
 
 
-@pytest.mark.parametrize("gpu_codec", list(GPU_CODECS), indirect=True)
-@pytest.mark.parametrize("case", [c for c in CASES if c not in TEXT_ONLY])
+# Engine variants: each changes the computation, so each needs its own round-trip coverage.
+V2_VARIANTS = {
+    "hybrid-v2": {},
+    "hybrid-v2:graph-triton": {"mode": "graph", "cdf": "triton"},
+    "hybrid-v2:graph-bucket": {"mode": "graph", "attn_bucket": 128},
+}
+
+
+GPU_UNDER_TEST = os.environ.get("GPU_CODECS", ",".join(V2_VARIANTS)).split(",")
+
+
+@pytest.mark.parametrize("gpu_codec", GPU_UNDER_TEST, indirect=True)
+@pytest.mark.parametrize("case", list(CASES))
 def test_gpu_roundtrip(gpu_codec, case):
+    if case in TEXT_ONLY | {"mixed"} and gpu_codec.name == "hybrid-v1":
+        pytest.skip("hybrid-v1 is text-only")
     data = CASES[case]
     assert gpu_codec.decompress(gpu_codec.compress(data)) == data

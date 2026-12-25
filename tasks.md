@@ -58,31 +58,70 @@ range-coder word padding. It also starts with zero context (about 425 tokens per
 - v2 must also verify each segment at encode time (`decode(encode(x)) == x`) and fall back if it fails.
 - The paper's zstd-19 number (3.10x on news) does not reproduce; we measure 2.42x.
 
-## Phase 1: Free wins (same model, same format semantics)
-- [ ] Tokenize the **whole file once**, then segment by tokens (fixes the UTF-8 split, removes the
-      first-token overhead per block). The Scout still routes by byte range.
-- [ ] Use one fixed-size StaticCache, allocated once and reused (no recompiles).
-- [ ] Build the CDF **on the GPU**: quantized logits → softmax → integer frequencies (16-bit, min freq 1)
-      → cumsum. Encoding needs only `(start, freq)` for the true token, 8 bytes per token instead of 1 MB.
-      Decoding does a GPU `searchsorted` on the coder's target value.
-- [ ] Replace per-token `constriction.Categorical` with a simple range/rANS coder (numba or a small Rust
-      or C extension) that consumes `(start, freq)` pairs.
-- [ ] Container v2: magic, version, model id and revision, codec parameters, varint headers.
+## Phase 1+2: v2 codec, lockstep batching ✅ first version (2026-12-25, `llm_compressor/v2/`)
+Merged because the forward pass dominates, so the Phase 1 items only pay off once batching exists.
+- [x] Tokenize each routed run once and segment by tokens. Each segment starts from BOS (or EOS for
+      models without BOS), so there is no raw first token.
+- [x] Scout block edges snap to UTF-8 character starts (fixes the v1 split bug). Adjacent same-route
+      blocks are merged into runs.
+- [x] Tokenizer round-trip check per run (`clean_up_tokenization_spaces=False`), falling back to zstd
+      if it fails. A CRC32 per LLM run catches a decoder diverging.
+- [x] **Lockstep batched codec** (`engine.py`): B segments per wave, the same forward computation for
+      encode and decode, padding lanes fed `start_id`. Bit-exact across processes on the same machine
+      (verified).
+- [x] Integer CDF on the GPU (`rans.logits_to_cdf`, total 2^28, min freq 1).
+- [x] **Interleaved rANS** (`rans.py`): one word stream per wave. Decoding runs entirely on the GPU,
+      with no host sync per step.
+- [x] Container v2 (`container.py`): magic + version, model registry code, fingerprint (model, revision,
+      dtype, prec, mode family), batch, seg_len, runs, waves.
+- [x] Fixed StaticCache, allocated up front and reset per wave.
+- [x] `mode="graph"`: the full step captured as one CUDA graph. 1.4x faster than eager on 1B, with
+      **byte-identical** archives. `inductor` (torch.compile) is slower and produces different bytes.
+- [x] Results, batch 64, Llama-3.1-8B-Instruct, eager: news 0.775 BPC (v1: 0.746) at 2.1 KB/s
+      (about 10x v1). arXiv full: 0.834 BPC at 5.1 KB/s. enwik8_1M: 0.663 BPC at 5.5 KB/s.
+- [x] **Model sweep** (`bench/sweep_models.sh`, graph mode, B=64, all round-trip OK). BPC / KB/s:
 
-## Phase 2: Parallelism (the big multiplier)
-- [ ] **Lockstep batched codec.** Split the token stream into B independent segments and run all B
-      segments one step at a time, with a batched KV cache. Use the **same code path for encode and
-      decode**, so the probabilities match by construction on the same hardware and software (no
-      reliance on rounding).
-- [ ] Optional fast encode via prefill (one forward pass per segment). This *only* works if decode
-      reproduces prefill logits exactly, which it does not by default. Treat it as research (see
-      Determinism below).
-- [ ] Use both GPUs: shard segments across devices.
-- [ ] Sweep segment length (256/512/1024/2048/4096) against BPC and throughput. Longer segments give
-      better BPC; shorter ones give more parallelism, which matters most for small files.
-- [ ] Context grafting: the paper primes segment i+1 with the tail of segment i. **On decode that tail is
-      only known after segment i finishes**, so it forces serial or wavefront decoding. Decide whether to
-      drop it, pipeline it, or store the graft tokens explicitly.
+      | model                | news   | arXiv full | enwik8_1M | KB/s (arXiv) | VRAM |
+      |----------------------|--------|------------|-----------|--------------|------|
+      | Llama-3.2-1B-Inst    | 0.900  | 1.009      | 0.872     | 21           | 7 GB |
+      | Llama-3.2-1B-Inst B=256 | 0.901 | 1.030    | 0.908     | 50           | 12 GB|
+      | Qwen3-0.6B           | 1.085  | 1.076      | 1.011     | 9.7          | 15 GB|
+      | Qwen3-1.7B           | 1.028  | 1.012      | 0.946     | 8.6          | 17 GB|
+      | Llama-3.2-3B-Inst    | 0.854  | 0.937      | 0.776     | 7.8          | 20 GB|
+      | Qwen3-4B-Base        | 0.823  | 0.811      | 0.722     | 5.9          | 26 GB|
+      | **Llama-3.1-8B (base)** | **0.744** | **0.800** | **0.613** | 5.2      | 31 GB|
+      | Llama-3.1-8B-Instruct| 0.775  | 0.834      | 0.663     | 5.2          | 31 GB|
+
+      Findings: base beats instruct by 4–8% (8B base on news, 0.744, already beats the paper's 0.746).
+      Qwen3 is slow for its size: the 152k vocab makes the (B, V+1) int64 CDF big (15 GB VRAM on 0.6B),
+      which the fused kernel addresses. Larger B on 1B costs about 2% BPC (shorter segments) for 2.4x speed.
+- [x] **Attention-length bucketing** (`attn_bucket=128`, `BucketedStaticLayer`): attention reads only
+      the first ceil(t/128)·128 cache slots; one CUDA graph per bucket, sharing a memory pool. Changes
+      shapes, so it has its own fingerprint family.
+- [x] **Fused Triton lookup** (`fused.py`, `cdf="triton"`): softmax → scale → floor → remainder →
+      target lookup / slot search in one kernel, with no (B, V+1) table. Encode and decode call the same
+      compiled kernel. Every step checks total == 2^prec. FMA contraction is pinned off
+      (`enable_fp_fusion=False`, since Triton 3.10 changes the default), and the Triton version is in
+      the fingerprint. Tests: `tests/test_fused.py`; the GPU round-trips run all three engine variants.
+- [x] Results, graph + triton + bucket128 (`--tag opt-v2`), all round-trip OK, BPC unchanged:
+      - 1B, 200 KB arXiv, B=64: 38 → 46 KB/s compress, 49 KB/s decompress.
+      - 1B, full arXiv, B=256: 50 → **81 KB/s** compress, **86 KB/s** decompress (about 485x v1 compress at 167 B/s, 350x v1 decompress at 245 B/s; the cost is BPC: 1.03 vs 0.80 for 8B base on the same file).
+      - 8B base, B=64: arXiv 5.2 → 6.8 KB/s at 0.800 BPC; enwik8_1M 5.7 → 7.4 KB/s at 0.613 BPC.
+        Still bound by weight reads at B=64.
+      - Cross-process check is byte-exact; decoding with a different variant is refused (fingerprint).
+- [ ] Record the engine variant (mode family, cdf, attn_bucket) in the header so the decoder can
+      configure itself, rather than having to be told and then checking the fingerprint.
+- [ ] Re-run Qwen3 with `cdf=triton` (it should gain the most).
+- [ ] 8B: larger batch (B=128 at max_seg_len 1024 fits about 16 GB of KV) to amortize weight reads.
+- [ ] The fingerprint omits torch/transformers/CUDA versions. Same-machine scope tolerates that, but
+      record them (or a hash of them) so an upgrade gives a clear error rather than a CRC failure.
+- [ ] Larger batches for small models (attention and CDF grow with B; the weight reads don't).
+- [ ] Encode-side work outside the GPU: `rans.encode` runs on the CPU per wave, which is fine now. Move
+      it to the GPU or overlap it if it starts to show up.
+- [ ] Small files: auto seg_len gives 256-token segments on a 14.5 KB file, which costs BPC (0.775 vs
+      0.746). Sweep `max/min seg_len` against throughput. Consider graft-free overlap ideas.
+- [ ] rANS flush is 8 bytes per segment (about 5% on a 14.5 KB file). Try a 32-bit-state final flush.
+- [ ] Second GPU: shard waves across devices (GPU 1 has been busy all day).
 
 ## Phase 3: Smaller model
 - [ ] Candidates, sweeping BPC on unseen text against tokens/s at batch B:

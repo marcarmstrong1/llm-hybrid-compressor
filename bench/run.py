@@ -67,6 +67,13 @@ def main():
     ap.add_argument("--max-bytes", type=int, default=None, help="truncate each input to N bytes")
     ap.add_argument("--model", default=None, help="model id for GPU codecs")
     ap.add_argument("--tag", default="", help="free-form label stored with each result")
+    ap.add_argument("--batch", type=int, default=None, help="v2: lanes per wave")
+    ap.add_argument("--seg-len", default=None, help="v2: tokens per segment, or 'auto'")
+    ap.add_argument("--max-seg-len", type=int, default=None, help="v2: cap for auto seg-len")
+    ap.add_argument("--mode", default=None, choices=["eager", "graph", "inductor"],
+                    help="v2 execution mode")
+    ap.add_argument("--attn-bucket", type=int, default=None, help="v2: attention length bucket (0=off)")
+    ap.add_argument("--cdf", default=None, choices=["torch", "triton"], help="v2: CDF implementation")
     args = ap.parse_args()
 
     from adapters import ALL_CODECS  # noqa: E402
@@ -82,7 +89,22 @@ def main():
     for cname in args.codec:
         cls = ALL_CODECS[cname]
         t0 = time.perf_counter()
-        codec = cls(model=args.model) if (cls.uses_gpu and args.model) else cls()
+        kw = {}
+        if cls.uses_gpu and args.model:
+            kw["model"] = args.model
+        if cname == "hybrid-v2":
+            for k, v in (("batch", args.batch), ("max_seg_len", args.max_seg_len)):
+                if v is not None:
+                    kw[k] = v
+            if args.seg_len is not None:
+                kw["seg_len"] = args.seg_len if args.seg_len == "auto" else int(args.seg_len)
+            if args.mode:
+                kw["mode"] = args.mode
+            if args.attn_bucket is not None:
+                kw["attn_bucket"] = args.attn_bucket
+            if args.cdf:
+                kw["cdf"] = args.cdf
+        codec = cls(**kw)
         load_s = time.perf_counter() - t0
         if cls.uses_gpu:  # warm-up (torch.compile etc.), timed separately
             t0 = time.perf_counter()

@@ -72,6 +72,27 @@ class HybridV1(Codec):
         return {"model": self.model, "threshold": self.threshold}
 
 
+class HybridV2Adapter(Codec):
+    """v2: lockstep batched LM + interleaved rANS (llm_compressor/v2). Already bytes -> bytes."""
+    name = "hybrid-v2"
+    uses_gpu = True
+
+    def __init__(self, model="meta-llama/Llama-3.1-8B-Instruct", **kw):
+        from llm_compressor.v2.codec import HybridV2
+        self.codec = HybridV2(model_id=model, **kw)
+
+    def compress(self, data):
+        blob = self.codec.compress(data)
+        self.last_stats = self.codec.last_stats
+        return blob
+
+    def decompress(self, blob):
+        return self.codec.decompress(blob)
+
+    def params(self):
+        return self.codec.params()
+
+
 CPU_CODECS = {c.name: c for c in (Zstd19, Xz9e, Brotli11)}
-GPU_CODECS = {HybridV1.name: HybridV1}
+GPU_CODECS = {HybridV1.name: HybridV1, HybridV2Adapter.name: HybridV2Adapter}
 ALL_CODECS = {**CPU_CODECS, **GPU_CODECS}

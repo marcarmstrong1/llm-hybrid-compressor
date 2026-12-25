@@ -19,6 +19,12 @@ model, keeping BPC on *unseen* text close to the paper. See `tasks.md`.
 
 ## Layout
 
+- `llm_compressor/v2/`: **the new codec**. `codec.py` (`HybridV2`, bytes to bytes), `engine.py`
+  (`LockstepLM`, the batched lockstep model runner with eager/graph/inductor modes and optional
+  `attn_bucket` attention-length bucketing), `fused.py` (Triton logits → rANS lookup kernel,
+  `cdf="triton"`), `rans.py` (interleaved rANS and `logits_to_cdf`), `container.py` (format v2, model
+  registry, Scout). Fastest configuration today: `mode="graph", cdf="triton", attn_bucket=128`.
+
 - `llm_compressor/core.py`: `OptimizedLLMCompressor`. Loads the model, quantizes logits ("grid snap"), and
   runs the serial token-by-token encode and decode with `constriction` RangeEncoder/Decoder.
 - `llm_compressor/hybrid.py`: `HybridCompressor`. Splits input into 2048-*byte* blocks, routes each through
@@ -48,7 +54,14 @@ model, keeping BPC on *unseen* text close to the paper. See `tasks.md`.
    both sides run the exact same computation.
 3. **The container format is versioned.** Any format change bumps a version byte in the header, and
    archives record the model id/revision and codec parameters they were made with.
-4. **Report BPC on unseen text** (`news_2025.txt` plus any newer corpora) alongside alice29. Memorized
+4. **v2 determinism rules.** Encode and decode run the same `LockstepLM` step. Anything that changes the
+   logits (dtype, batch, seg_len, kernels, execution-mode family) must be in the header or fingerprint.
+   Never use `torch.compile(mode="max-autotune")`: timing-based kernel choice can differ between
+   processes. Hub kernels are disabled (`USE_HUB_KERNELS=NO`). Triton kernels pin their compile
+   options (e.g. `enable_fp_fusion=False`) and put the Triton version in the fingerprint. Verify any
+   engine change with `bench/xproc_check.py` (compress and decompress in separate processes) and add
+   the variant to `V2_VARIANTS` in `tests/test_roundtrip.py`.
+5. **Report BPC on unseen text** (`news_2025.txt` plus any newer corpora) alongside alice29. Memorized
    text flatters large models.
 
 ## Environment

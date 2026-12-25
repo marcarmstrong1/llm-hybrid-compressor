@@ -31,6 +31,9 @@ def gpu_status():
     return status
 
 
+_CLAIMED = None
+
+
 def claim_idle_gpu(prefer=None, samples=5, interval_s=2.0):
     """Return the index of an idle GPU and pin CUDA_VISIBLE_DEVICES to it, or exit with a message.
 
@@ -38,6 +41,10 @@ def claim_idle_gpu(prefer=None, samples=5, interval_s=2.0):
     seconds. Sample several times; a GPU counts as idle if any sample is idle *and* no sample shows
     another process or significant memory.
     """
+    global _CLAIMED
+    if _CLAIMED is not None:
+        # Already claimed by this process (whose own CUDA context now makes that GPU look busy).
+        return _CLAIMED
     import time
     status = None
     for i in range(samples):
@@ -64,6 +71,7 @@ def claim_idle_gpu(prefer=None, samples=5, interval_s=2.0):
         sys.exit("No idle GPU; leaving the machine alone.")
     g = idle[0]
     os.environ["CUDA_VISIBLE_DEVICES"] = str(g["index"])
+    _CLAIMED = g
     print(f"[gpu] using GPU {g['index']} ({g['name']})", file=sys.stderr)
     return g
 
