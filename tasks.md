@@ -45,7 +45,7 @@ range-coder word padding. It also starts with zero context (about 425 tokens per
 - [ ] Canterbury: the server returned 503 all day, so retry. This also blocks reproducing alice29
       (paper: 0.39 BPC).
 - [x] Baselines: zstd-19, xz-9e, brotli-11.
-- [ ] ts_zip / cmix / nncp reference numbers, from their published results or by running them.
+- [x] ts_zip / cmix / nncp reference numbers (ts_zip measured here; cmix/nncp as published, see `bench/SOTA.md`).
 - [x] `tests/test_roundtrip.py`: CPU codecs pass. hybrid-v1 **fails** the UTF-8 boundary case.
 - [x] Profile (`bench/profile_v1.py`).
 - [x] Reproduce: news_2025 matches exactly (0.7457 BPC, 1,356 B).
@@ -205,8 +205,8 @@ Scope follows the 2026-12-25 decision (same-machine first). Cross-hardware deter
 - [x] Tests: `tests/test_integrity.py` (self-describing header, corrupted payload, simulated logit
       divergence detected and localized by the end state, stack mismatch refused then allowed, verify
       fallback, verify produces identical bytes).
-- [ ] GPU 0 vs GPU 1 (same model of card): blocked while GPU 1 is in use. Expected identical (same
-      SASS, same cuBLAS heuristics), but unmeasured.
+- [x] GPU 0 vs GPU 1 (same model of card): the 100 MB enwik8 archive made on GPU 0 decodes byte-exactly
+      on GPU 1 (2026-12-25).
 - [ ] Deferred (cross-hardware): (b) integer or fixed-point inference; (c) re-decode on the target
       stack before deleting the original (`verify=True` covers the same-stack case); (d) coarse
       logit grids with a measured error rate. Characterize prefill-vs-step and GPU-A-vs-B mismatch
@@ -254,11 +254,27 @@ Scope follows the 2026-12-25 decision (same-machine first). Cross-hardware deter
       OK across processes and the archive is reproducible.
 - [x] Second GPU (GPU 1, idle 2026-12-25): ts_zip also non-reproducible there (2 of 9 decodes correct
       overall); hzip's GPU-0 enwik8 archive decodes correctly on GPU 1.
-- [ ] ts_zip on a different machine or driver; run the Nov 2026 paper's code on the same files.
-- [ ] transformers warns that `past_key_values` is renamed to `cache` (removal in 5.40). Migrate,
-      and check that the archives are unchanged (the transformers version is already in the stack hash).
-- [ ] Batch-invariant kernels for portable archives.
+- [ ] ts_zip on a different machine or driver.
+- [x] Nov 2026 paper's code (Yan et al.) rerun on arXiv / enwik8_1M / enwik8_10M (2026-12-26, table in
+      `bench/SOTA.md`). hzip is denser on 2 of 3 files and 2–3.6x faster to decode. Yan is 1% denser
+      on 10 MB with `--kv_sink 4` (sliding window).
+- [x] `past_key_values` → `cache` (2026-12-26): the engine picks the keyword from the model's forward
+      signature. Archives are byte-identical before and after (fast and balanced, news); 141 GPU tests pass.
+- [ ] **Scout upper threshold** (paper's τ_max = 3.0 → zstd-19) costs 8% on enwik8_1M (0.935 → 0.862) and
+      3% on 10 MB, with no change on arXiv. Before changing the default, check repetitive inputs (logs, CSV,
+      code), and consider a cost-based rule (LLM estimate vs zstd size) instead of a fixed ratio.
+- [ ] Sliding-window context (with attention sinks) instead of hard segment restarts: Yan gets 0.881 vs
+      our 0.892 on enwik8_10M this way.
 - [ ] Large-file throughput: cap the segment length under 16 MB frames.
+
+## Phase 7: Portable archives (design: `docs/PORTABILITY.md`)
+- [x] Fake-quant probe: W8A8 + int8 LM head + int8 Q/K/V + 2^-16 softmax grid costs +0.6% BPC
+      (Llama-3.2-1B) and +2.1% (Qwen2.5-0.5B) on unseen arXiv (`bench/w8a8_probe.py`,
+      `bench/int_attn_probe.py`).
+- [ ] Simulate fixed-point RMSNorm / SiLU / RoPE / exp; K smoothing for Qwen; calibrated scales; 8B.
+- [ ] Integer reference model (exact, CPU) and quantized-model format plus hash.
+- [ ] GPU integer engine (int8 tensor-core GEMMs, integer-only Triton kernels), bit-identical to the reference.
+- [ ] Container v4 portable flag; cross-device and cross-stack validation.
 
 ---
 

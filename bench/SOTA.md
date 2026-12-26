@@ -31,11 +31,43 @@ hzip is byte-identical across repeated runs and processes, and round-trips the 1
 archive made on GPU 0 also decodes correctly on GPU 1 (same card model and stack).
 (`bench/determinism.py` has the controlled study; the integrity checks catch divergence.)
 
+## Yan et al. (arXiv 2611.05871) rerun on this machine (2026-12-26)
+
+Their public code (github.com/Angie-Yan/LLM-based-Data-Compression, commit 1dba115, no license file)
+ran in an isolated venv with their pins (torch 2.5.1+cu121, transformers 4.46.3, Triton 3.1). Setup:
+MSMC+AC with n=1 (backbone only, their densest mode), FP16, B=256, batch-invariant attention and linear
+kernels on. Encode and decode ran in **separate processes** on GPU 1, and every output matched its
+input byte for byte. At n=1 the MSMC heads are loaded but never used (only the base LM head predicts),
+so an all-zero placeholder head file stood in for their unreleased trained heads. Speeds are their
+own reported timings (model load excluded, as in ours). hzip: Qwen2.5-0.5B base, B=256,
+`graph/triton/bucket128`, GPU 0.
+
+| file | Yan, Instruct (paper setup) | Yan, base | Yan, base, `--kv_sink 4` | hzip `fast` (paper Scout) | hzip `fast`, Scout upper threshold off |
+|---|---:|---:|---:|---:|---:|
+| arXiv Dec-2026 (1.38 MB) | 1.087, 70 / 42 KB/s | 1.084, 71 / 42 | 1.002, 70 / 42 | 0.994, 136 / 144 | **0.994, 136 / 153** |
+| enwik8 first 1 MB | 0.905, 55 / 33 | 0.884, 55 / 33 | – (no overflow) | 0.935, 69 / 69 | **0.862, 108 / 114** |
+| enwik8 first 10 MB | 1.380, 40 / 26 | 1.300, 41 / 26 | **0.881**, 41 / 26 | 0.919, 82 / 85 | 0.892, 80 / 86 |
+
+(encode / decode KB/s)
+
+- Their defaults (`kv_sink 0`) drop the first tokens when a stream overflows its 1024-token context,
+  which wrecks BPC on long streams (1.30 on 10 MB). With 4 sink tokens, their own option, they match
+  their published 10 MB figure (0.81 on Simple Wikipedia; 0.88 here on enwik8).
+- With sinks, Yan is 1% denser on enwik8_10M (a sliding window keeps more context than hzip's
+  2048-token segment restarts). hzip is denser on arXiv and enwik8_1M, and **2–3.6x faster to decode**
+  on every file.
+- Their encode-only speed (70 KB/s on 1.38 MB) is close to their published 81 KB/s on an H100. Their
+  decode is 1.7x slower than their encode; hzip's decode is as fast as its encode.
+- **Our own finding:** the paper's Scout upper threshold (zstd-1 ratio > 3.0 → zstd-19) hurts hzip on
+  markup-heavy text. On enwik8_1M it sends 57 KB to zstd at ~1.6 bpb and splits the LLM part into 15
+  runs that each restart context. Turning it off gives 8% smaller output and 58% more speed there.
+  Not yet the default: repetitive inputs (logs) need checking first.
+
 ## Published systems (not rerun here)
 
 | system | model | reported | speed | notes |
 |---|---|---|---|---|
-| Invocation Bottleneck (Yan et al., arXiv 2611.05871, Nov 2026) | Qwen2.5-0.5B, B=256, H100 | Wiki 0.88, Code 0.58 bpb | MSMC+AC n=1: 81 KB/s enc / 43 KB/s dec | Lockstep B streams, GPU-side coding, **batch-invariant kernels** (encoder and decoder match across shapes). Numbers from a partial read: verify against the PDF |
+| Invocation Bottleneck (Yan et al., arXiv 2611.05871, Nov 2026) | Qwen2.5-0.5B, B=256, H100 | Wiki 0.88, Code 0.58 bpb | MSMC+AC n=1: 81 KB/s enc / 43 KB/s dec | Lockstep B streams, GPU-side coding, **batch-invariant kernels** (encoder and decoder match across shapes). Rerun here: see above |
 | High-Throughput LLM Compression (Adams et al., arXiv 2610.17586, Oct 2026) | Qwen2.5-0.5B, A100 | text8 ratio ~7.05 (≈1.13 bpb) | ~35 KB/s compress (headline 181 KB/s); no decode figure | Inconsistent tables; determinism not addressed |
 | Nacrith (Tacconelli, arXiv 2602.19626, Feb 2026) | SmolLM2-135M + n-gram mixing | enwik8 0.939, alice29 0.918 | ~20–30 tokens/s (GTX 1050 Ti) | Same-stack determinism |
 | ts_zip (Bellard, 2024) | RWKV 169M q8 | enwik8 1.106, enwik9 1.084 | "up to 1 MB/s" (RTX 4090) | See the measurements above |
@@ -68,7 +100,8 @@ defensible as "fastest LLM compressor" (ts_zip) or as "first batched LLM compres
 ## To strengthen before writing
 1. ~~Confirm the ts_zip failure on another GPU~~ (done: reproduced on GPU 1). A different machine or
    driver would still help.
-2. Run the Nov 2026 paper's public code on this GPU on the same files.
-3. Add batch-invariant kernels (cross-shape and cross-GPU determinism) so hzip is also portable.
+2. ~~Run the Nov 2026 paper's public code on this GPU on the same files~~ (done, see above).
+3. Portable archives: see `docs/PORTABILITY.md` (integer-only inference is the proposed route;
+   Yan et al.'s batch-invariant float kernels only cover batch shape on one GPU architecture).
 4. Tune the throughput for large files (a segment cap around 1024 under 16 MB frames; enwik8 ran at
    95 KB/s against 139 on 1.4 MB).

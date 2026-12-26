@@ -1,0 +1,120 @@
+# Portable archives: design notes (draft, 2026-12-26)
+
+**Goal:** an `.hz` archive made on one machine decodes on any other supported machine. Today it
+decodes only on the same GPU model with the same software stack (`StackMismatchError` otherwise).
+
+## Why archives are tied to the stack today
+
+Decoding has to recompute the encoder's probability tables bit for bit. Floating-point results
+depend on the *order* of operations, and that order is chosen by things that differ between machines:
+
+| source | varies with | example |
+|---|---|---|
+| GEMM algorithm (cuBLAS / cuBLASLt heuristics, split-K, tile shape) | GPU model, CUDA/cuBLAS version, batch shape | the same `x @ W` gives different last bits on Ada vs Hopper |
+| Tensor-core MMA internals (accumulation order and width inside one instruction) | GPU architecture | `mma.sync` (sm80/89) vs `wgmma` (sm90) |
+| Attention kernel (FMHA variant, split-KV) | GPU, torch version, sequence length | |
+| Reductions (RMSNorm mean, softmax max/sum) | kernel launch config, torch version | |
+| Transcendentals (`exp`, `rsqrt`, SiLU) | libdevice / `ex2.approx` implementation | |
+| Compiler (FMA contraction, fusion) | Triton / nvcc version | why Triton is pinned and in the fingerprint |
+
+Yan et al. (arXiv 2611.05871) make every kernel batch-invariant with a fixed reduction order. That
+fixes **shape** dependence on one GPU. Their paper states that losslessness holds only for the same
+kernels, GPU architecture and n; cross-GPU decoding is not tested.
+
+## Options
+
+### A. Fixed-order float kernels (Yan-style, extended)
+
+Write every op ourselves in fixed order, in FP32 on CUDA cores (no tensor cores), with correctly
+rounded or self-implemented transcendentals and FMA contraction pinned.
+
+- IEEE-754 FP32 add, mul and FMA are exactly specified, so the same op sequence gives the same
+  bits on any compliant device.
+- Weaknesses:
+  - Every elementwise op has to be owned, not just GEMM and attention.
+  - Compiler upgrades can still reorder operations.
+  - CUDA-core FP32 is about 4x below FP16 tensor-core throughput on Ada, so a large slowdown.
+- Portability: same vendor, probably; not CPU without great care.
+
+### B. Integer-only inference (recommended direction)
+
+Weights int8 (per-channel scales), activations int8 (per-token scales), int32 accumulation.
+Requantization, RMSNorm, softmax, SiLU and RoPE use fixed-point integer arithmetic (I-BERT /
+I-LLM style).
+
+- **Integer addition is associative.** The result is exact whatever the tile shape, split-K,
+  reduction tree, tensor-core instruction, compiler or device. GEMMs can then use any fast kernel,
+  int8 tensor cores included, and remain portable.
+- The archive depends only on the quantized model and our integer op definitions, both of which we
+  hash. CUDA, cuBLAS, torch, Triton and GPU model drop out of the stack hash.
+- A slow pure-NumPy reference decoder becomes possible: it decodes on a CPU, checks any GPU
+  implementation, and makes long-term archival credible.
+- Speed: int8 tensor cores on Ada are about 2x FP16, and weights and KV cache are half the bytes. It
+  could be *faster* than today's bf16 path, but the nonlinear parts in fixed point need careful
+  kernels.
+- Precedent: Ballé et al. 2019 (integer networks for image compression); integer-only discrete flows
+  (ICML 2022); 2026 LiDAR codec with integer-only bit-exact inference. No LLM text compressor is
+  known to do this.
+
+### C. Robust coding over float (rejected)
+
+Quantize probabilities coarsely and hope cross-device error stays below the rounding margin. The
+encoder cannot know the decoder's error, and errors compound through 20+ layers. Invariant 2 in
+CLAUDE.md already rules this out.
+
+## First measurement: what does integer arithmetic cost in BPC?
+
+Fake-quant probe (float simulation of the integer rounding), 300 KB of unseen arXiv (Dec 2026),
+1024-token windows. Quantization is naive symmetric with no calibration and no SmoothQuant.
+
+| model | bf16 | W8 | W8A8 | + int8 LM head | + int8 Q/K/V, P on 2^-16 grid | P 2^-12 | P 2^-8 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Llama-3.2-1B | 0.9120 | 0.9128 | 0.9167 | 0.9169 | **0.9172 (+0.6%)** | 0.9173 | 0.9219 |
+| Qwen2.5-0.5B | 0.9687 | 0.9695 | 0.9757 | 0.9779 | **0.9891 (+2.1%)** | 0.9885 | 0.9930 |
+
+- Linear layers in int8 cost about 0.5–0.9% BPC.
+- Attention in int8 is free for Llama. For Qwen it costs about 1.1% more, probably from Qwen2's
+  K-projection outlier channels. Per-channel K scaling or a K smoothing transform is the usual fix.
+- A 12-bit softmax grid is enough.
+- Not yet simulated: fixed-point RMSNorm, SiLU, RoPE and exp. Fixed point at 16+ bits should be
+  far below int8 noise, but this needs measuring.
+
+Scripts: `bench/w8a8_probe.py`, `bench/int_attn_probe.py` (e.g. `... bench/data/unseen/arxiv_2026_12.txt 300000`).
+
+## Plan
+
+1. **Finish the accuracy study (cheap, float simulation):**
+   - fixed-point RMSNorm, SiLU, RoPE and exp;
+   - K smoothing for Qwen;
+   - calibrated scales (SmoothQuant-style, with static or per-token activation scales);
+   - all presets, including 8B.
+
+   Go/no-go: ≤2% BPC loss for `balanced`.
+2. **Integer reference model** in NumPy/PyTorch int64. It is slow but exact, and it is the
+   specification. Define the quantized model format (int8 weights, scales as integer multiplier
+   plus shift), with its hash recorded in the header.
+3. **GPU integer engine:**
+   - `torch._int_mm` / int8 tensor cores for GEMMs;
+   - Triton kernels for the fixed-point nonlinear ops, written with integer ops only, so compiler
+     changes cannot alter results;
+   - CUDA graph capture as today.
+
+   Must match the reference exactly on every op.
+4. **Container v4:** a portable flag. The stack hash is replaced by the integer-spec version and the
+   quantized-model hash. The rANS end-state and CRC checks stay.
+5. **Cross-device validation:**
+   - GPU 0 vs GPU 1;
+   - GPU vs CPU reference;
+   - different torch/CUDA/Triton versions (separate venvs);
+   - ideally a different GPU generation (borrowed or cloud machine).
+6. **Paper angle:** the first LLM text compressor with archives that are portable by construction.
+   This is substantially beyond the IntelliSys paper, Yan et al. (same-arch only) and ts_zip (2/9
+   decodes here).
+
+## Open questions
+
+- Is the fixed-point softmax normalizer (a division) exact enough with integer reciprocal plus
+  shift? It must be *deterministic*, not *accurate*; any fixed rule is fine.
+- int8 vs int16 activations for the most sensitive layers (down_proj inputs often have outliers).
+- Does `torch._int_mm` behave the same across versions? Integer GEMM is exact, so yes as long as
+  int32 never overflows: |sum| ≤ 127·127·K, K ≤ 14336 for 8B → 2.3e8 < 2^31. OK.

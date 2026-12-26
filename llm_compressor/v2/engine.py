@@ -5,6 +5,7 @@ every step (padding lanes are fed `start_id` on both sides). On one machine and 
 logits are therefore bit-identical, and no logit rounding is needed. This is the v2 replacement for the
 v1 "grid snap".
 """
+import inspect
 import os
 
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")  # deterministic cuBLAS workspaces
@@ -108,6 +109,10 @@ class LockstepLM:
         self.tokenizer = AutoTokenizer.from_pretrained(model_id)
         self.model = AutoModelForCausalLM.from_pretrained(
             model_id, dtype=dtype, device_map=device, attn_implementation="sdpa").eval()
+        # transformers renamed `past_key_values` to `cache` (old name removed in 5.40). Same tensor,
+        # same computation: only the keyword differs, so archives are unaffected.
+        params = inspect.signature(self.model.forward).parameters
+        self._cache_kw = "cache" if "cache" in params else "past_key_values"
         tok = self.tokenizer
         self.start_id = tok.bos_token_id if tok.bos_token_id is not None else tok.eos_token_id
         revision = getattr(self.model.config, "_commit_hash", None) or "?"
@@ -184,7 +189,7 @@ class LockstepLM:
             self.cache.reset()
 
     def _forward_eager(self, inp, pos):
-        out = self.model(input_ids=inp, past_key_values=self.cache, cache_position=pos, use_cache=True)
+        out = self.model(input_ids=inp, cache_position=pos, use_cache=True, **{self._cache_kw: self.cache})
         return out.logits[:, -1, :]
 
     def _step_fn(self, inp, pos, tgt, slot):
