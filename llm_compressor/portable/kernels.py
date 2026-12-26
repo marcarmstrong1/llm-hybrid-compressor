@@ -1,0 +1,299 @@
+"""Triton kernels for the portable integer engine.
+
+Integer-only, so their results do not depend on the compiler, tile sizes or GPU. Each kernel must
+equal its torch reference in ``model.py`` / ``intops.py`` bit for bit (``tests/test_portable.py``).
+Triton integer semantics used here: ``>>`` on signed ints is arithmetic (flooring), ``//`` and ``%``
+truncate toward zero (so ``_floordiv`` fixes the sign case).
+"""
+import torch
+import triton
+import triton.language as tl
+
+from . import intops as I
+
+
+@triton.jit
+def _round_shift(x, s):
+    """round(x / 2^s), half up, for 0 <= s <= 62 (tensor s, broadcastable)."""
+    sm1 = tl.maximum(s - 1, 0)
+    bias = tl.where(s > 0, tl.full(s.shape, 1, tl.int64) << sm1, 0)
+    return (x + bias) >> s
+
+
+@triton.jit
+def _floordiv(a, b):
+    q = a // b
+    r = a % b
+    return tl.where((r != 0) & ((r < 0) != (b < 0)), q - 1, q)
+
+
+@triton.jit
+def _exp2_neg(t, T1, T2):
+    u = tl.maximum(-t, 0)
+    n = u >> 20
+    f = u & ((1 << 20) - 1)
+    v = (tl.load(T1 + (f >> 10)) * tl.load(T2 + (f & 1023)) + (1 << 29)) >> 30
+    return tl.where(n > 62, 0, _round_shift(v, tl.minimum(n, 62)))
+
+
+@triton.jit
+def _attn_decode_kernel(QQ, RQ, KQ, RK, VQ, RV, O, LEN, T1, T2,
+                        cl, lim_base, R,
+                        sq_b, sq_h, sq_r, sk_b, sk_h, sk_s, sr_b, sr_h, so_b, so_h, so_r,
+                        RP: tl.constexpr, D: tl.constexpr, BS: tl.constexpr):
+    b = tl.program_id(0)
+    h = tl.program_id(1)
+    L = tl.load(LEN)
+    r_idx = tl.arange(0, RP)
+    d_idx = tl.arange(0, D)
+    rmask = r_idx < R
+    q = tl.load(QQ + b * sq_b + h * sq_h + r_idx[:, None] * sq_r + d_idx[None, :],
+                mask=rmask[:, None], other=0).to(tl.int32)                       # (RP, D)
+    rq = tl.load(RQ + b * sr_b + h * sr_h + r_idx, mask=rmask, other=0).to(tl.int64)  # (RP,)
+    kbase = KQ + b * sk_b + h * sk_h
+    vbase = VQ + b * sk_b + h * sk_h
+    rkbase = RK + b * (sk_b // D) + h * (sk_h // D)     # rk/rv: (B, KVH, S, 1) contiguous
+    rvbase = RV + b * (sk_b // D) + h * (sk_h // D)
+    cl64 = tl.full((1,), cl, tl.int64)
+    NEG = -(1 << 62)
+    # pass 1: exact row max of the scores
+    m = tl.full((RP,), NEG, tl.int64)
+    for s0 in range(0, L, BS):
+        s_idx = s0 + tl.arange(0, BS)
+        smask = s_idx < L
+        k = tl.load(kbase + s_idx[:, None] * sk_s + d_idx[None, :], mask=smask[:, None], other=0).to(tl.int32)
+        rk = tl.load(rkbase + s_idx, mask=smask, other=0).to(tl.int64)
+        dot = tl.sum((q[:, None, :] * k[None, :, :]).to(tl.int64), axis=2)          # (RP, BS)
+        sc = tl.where(smask[None, :], dot << rk[None, :], NEG)
+        m = tl.maximum(m, tl.max(sc, axis=1))
+    # pass 2: probabilities and the weighted value sum
+    z = tl.maximum(24 - rq, 0)
+    e_lim = 40 - rq - z
+    lb = tl.full((RP,), lim_base, tl.int64)
+    lim = tl.where(e_lim >= 0, lb << tl.maximum(e_lim, 0), _round_shift(lb, tl.maximum(-e_lim, 0)))
+    tsh = 50 - rq - z
+    num = tl.zeros((RP, D), tl.int64)
+    den = tl.zeros((RP,), tl.int64)
+    for s0 in range(0, L, BS):
+        s_idx = s0 + tl.arange(0, BS)
+        smask = s_idx < L
+        k = tl.load(kbase + s_idx[:, None] * sk_s + d_idx[None, :], mask=smask[:, None], other=0).to(tl.int32)
+        rk = tl.load(rkbase + s_idx, mask=smask, other=0).to(tl.int64)
+        dot = tl.sum((q[:, None, :] * k[None, :, :]).to(tl.int64), axis=2)
+        sc = dot << rk[None, :]
+        delta = _round_shift(sc - m[:, None], z[:, None])
+        delta = tl.maximum(delta, -lim[:, None])
+        t = _round_shift(delta * cl64, tsh[:, None])
+        p = (_exp2_neg(t, T1, T2) + (1 << 14)) >> 15                                # round_shift(., 15)
+        p = tl.where(smask[None, :], p, 0)
+        v = tl.load(vbase + s_idx[:, None] * sk_s + d_idx[None, :], mask=smask[:, None], other=0).to(tl.int64)
+        rv = tl.load(rvbase + s_idx, mask=smask, other=0).to(tl.int64)
+        w = v << rv[:, None]                                                        # (BS, D)
+        num += tl.sum(p[:, :, None] * w[None, :, :], axis=1)
+        den += tl.sum(p, axis=1)
+    o = _floordiv(2 * num + den[:, None], 2 * den[:, None])
+    tl.store(O + b * so_b + h * so_h + r_idx[:, None] * so_r + d_idx[None, :], o, mask=rmask[:, None])
+
+
+def attn_decode(qq, rq, kq, rk, vq, rv, kv_len, cl, lim_base, BS=16):
+    """Decode-step attention, equal to ``model.attend(..., mask=None)`` over the first kv_len keys.
+
+    qq: (B, KVH, R, d) int64, rq: (B, KVH, R, 1) int64; kq/vq: (B, KVH, S, d) int16 contiguous;
+    rk/rv: (B, KVH, S, 1) int8 contiguous; kv_len: int64 tensor of shape (1,) on the device.
+    Returns (B, KVH, R, d) int64."""
+    B, KVH, R, D = qq.shape
+    assert kq.is_contiguous() and vq.is_contiguous() and rk.is_contiguous() and rv.is_contiguous()
+    qq = qq.contiguous()
+    rq = rq.reshape(B, KVH, R).contiguous()
+    o = torch.empty((B, KVH, R, D), dtype=torch.int64, device=qq.device)
+    t1, t2 = I.exp_tables_on(qq.device)
+    RP = triton.next_power_of_2(R)
+    _attn_decode_kernel[(B, KVH)](
+        qq, rq, kq, rk, vq, rv, o, kv_len, t1, t2, cl, lim_base, R,
+        qq.stride(0), qq.stride(1), qq.stride(2), kq.stride(0), kq.stride(1), kq.stride(2),
+        rq.stride(0), rq.stride(1), o.stride(0), o.stride(1), o.stride(2),
+        RP=RP, D=D, BS=BS, num_warps=4)
+    return o
+
+
+# ---------------------------------------------------------------------------------------------
+# activation quantization + limb split (equal to intops.quant_po2 followed by intops._limbs8)
+
+@triton.jit
+def _quant_rows_kernel(X, XH, XL, R, K, sx, sl, QMAX: tl.constexpr, BK: tl.constexpr):
+    row = tl.program_id(0)
+    m = tl.zeros((BK,), tl.int64)
+    for k0 in range(0, K, BK):
+        k = k0 + tl.arange(0, BK)
+        x = tl.load(X + row * sx + k, mask=k < K, other=0)
+        m = tl.maximum(m, tl.abs(x))
+    m = tl.max(m, axis=0)
+    # r0 = max(0, bitlen(m) - bitlen(QMAX)) = number of shifts r >= 0 with (m >> r) >= 2^(bitlen(QMAX))
+    TOP: tl.constexpr = 1 << 15  # bitlen(32639) = 15
+    r = 0
+    for s in range(0, 48):
+        r += ((m >> s) >= TOP).to(tl.int32)
+    r = r.to(tl.int64)
+    for _ in range(2):
+        rm1 = tl.maximum(r - 1, 0)
+        rs = tl.where(r > 0, (m + (tl.full((), 1, tl.int64) << rm1)) >> r, m)
+        r = r + (rs > QMAX).to(tl.int64)
+    tl.store(R + row, r)
+    rm1 = tl.maximum(r - 1, 0)
+    bias = tl.where(r > 0, tl.full((), 1, tl.int64) << rm1, 0)
+    for k0 in range(0, K, BK):
+        k = k0 + tl.arange(0, BK)
+        x = tl.load(X + row * sx + k, mask=k < K, other=0)
+        q = (x + bias) >> r
+        lo = ((q + 128) & 255) - 128
+        hi = (q - lo) >> 8
+        tl.store(XH + row * sl + k, hi.to(tl.int8), mask=k < K)
+        tl.store(XL + row * sl + k, lo.to(tl.int8), mask=k < K)
+
+
+def quant_rows(x, Kp=None):
+    """x: (N, K) int64 -> (xh, xl) int8 limbs (N, Kp) zero-padded to Kp columns, r (N,) int64."""
+    N, K = x.shape
+    Kp = Kp or K
+    x = x.contiguous()
+    xh = torch.zeros((N, Kp), dtype=torch.int8, device=x.device)
+    xl = torch.zeros((N, Kp), dtype=torch.int8, device=x.device)
+    r = torch.empty(N, dtype=torch.int64, device=x.device)
+    _quant_rows_kernel[(N,)](x, xh, xl, r, K, x.stride(0), xh.stride(0), QMAX=I.Q16_MAX, BK=1024, num_warps=4)
+    return xh, xl, r
+
+
+# ---------------------------------------------------------------------------------------------
+# int8-limb GEMM with the requantization epilogue (equal to IntLM._linear)
+
+@triton.jit
+def _limb_gemm_kernel(XH, XL, WH, WL, R, MC, KE, BIAS, Y, M, N, K, fx_minus_fout,
+                      sx, sw, sy, TWO_W: tl.constexpr, HAS_BIAS: tl.constexpr,
+                      BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+    pm = tl.program_id(0)
+    pn = tl.program_id(1)
+    rm = pm * BM + tl.arange(0, BM)
+    rn = pn * BN + tl.arange(0, BN)
+    rk = tl.arange(0, BK)
+    hh = tl.zeros((BM, BN), tl.int32)
+    lh = tl.zeros((BM, BN), tl.int32)
+    hl = tl.zeros((BM, BN), tl.int32)
+    ll = tl.zeros((BM, BN), tl.int32)
+    for k0 in range(0, K, BK):
+        kk = k0 + rk
+        am = (rm[:, None] < M) & (kk[None, :] < K)
+        bm = (kk[:, None] < K) & (rn[None, :] < N)
+        xh = tl.load(XH + rm[:, None] * sx + kk[None, :], mask=am, other=0)
+        xl = tl.load(XL + rm[:, None] * sx + kk[None, :], mask=am, other=0)
+        wh = tl.load(WH + rn[None, :] * sw + kk[:, None], mask=bm, other=0)   # (BK, BN) view of (N, K)
+        hh += tl.dot(xh, wh, out_dtype=tl.int32)
+        lh += tl.dot(xl, wh, out_dtype=tl.int32)
+        if TWO_W:
+            wl = tl.load(WL + rn[None, :] * sw + kk[:, None], mask=bm, other=0)
+            hl += tl.dot(xh, wl, out_dtype=tl.int32)
+            ll += tl.dot(xl, wl, out_dtype=tl.int32)
+    if TWO_W:
+        acc = (hh.to(tl.int64) << 16) + ((lh.to(tl.int64) + hl.to(tl.int64)) << 8) + ll.to(tl.int64)
+    else:
+        acc = (hh.to(tl.int64) << 8) + lh.to(tl.int64)
+    nmask = rn < N
+    mmask = rm < M
+    mc = tl.load(MC + rn, mask=nmask, other=0)
+    ke = tl.load(KE + rn, mask=nmask, other=0)
+    r = tl.load(R + rm, mask=mmask, other=0)
+    prod = acc * mc[None, :]
+    sh = ke[None, :] + (fx_minus_fout - r)[:, None]
+    shc = tl.minimum(sh, 62)
+    rs = (prod + tl.where(shc > 0, tl.full(shc.shape, 1, tl.int64) << tl.maximum(shc - 1, 0), 0)) >> tl.maximum(shc, 0)
+    y = tl.where(sh >= 0, rs, prod << tl.maximum(-sh, 0))
+    if HAS_BIAS:
+        y += tl.load(BIAS + rn, mask=nmask, other=0)[None, :]
+    tl.store(Y + rm[:, None] * sy + rn[None, :], y, mask=mmask[:, None] & nmask[None, :])
+
+
+def limb_linear(x, Fx, p, F_out):
+    """Fused ``IntLM._qlinear``: x (M, K) int64 at F = Fx -> (M, N) int64 at F_out."""
+    from .model import F_H
+    assert F_out == F_H, "the bias epilogue assumes F_out == F_H"
+    W = p["W"]
+    N, K = W.shape
+    xh, xl, r = quant_rows(x)
+    limbs = W.limbs()
+    wh = limbs[0][0]
+    wl = limbs[1][0] if len(limbs) > 1 else wh
+    M = x.shape[0]
+    y = torch.empty((M, N), dtype=torch.int64, device=x.device)
+    bias = p["b"] if p["b"] is not None else p["m"]
+    BM, BN, BK = 64, 64, 64
+    grid = (triton.cdiv(M, BM), triton.cdiv(N, BN))
+    _limb_gemm_kernel[grid](xh, xl, wh, wl, r, p["m"], p["ke"], bias, y, M, N, K, Fx - F_out,
+                            xh.stride(0), wh.stride(0), y.stride(0), TWO_W=len(limbs) > 1,
+                            HAS_BIAS=p["b"] is not None, BM=BM, BN=BN, BK=BK, num_warps=4)
+    return y
+
+
+# ---------------------------------------------------------------------------------------------
+# logits -> frequencies -> CDF (equal to IntLM.freqs followed by cumsum with a leading 0)
+
+@triton.jit
+def _freqs_cdf_kernel(LG, CDF, T1, T2, V, sl, sc, l2e, clamp, PREC: tl.constexpr, BV: tl.constexpr):
+    row = tl.program_id(0)
+    NEG = -(1 << 62)
+    # pass 1: max logit and its first index
+    best = tl.full((BV,), NEG, tl.int64)
+    for v0 in range(0, V, BV):
+        v = v0 + tl.arange(0, BV)
+        x = tl.load(LG + row * sl + v, mask=v < V, other=NEG)
+        best = tl.maximum(best, x)
+    mx = tl.max(best, axis=0)
+    l2e64 = tl.full((), l2e, tl.int64)
+    # pass 2: S = sum e and max e (the remainder goes to the first index of max e, as in IntLM.freqs)
+    ssum = tl.zeros((BV,), tl.int64)
+    emx = tl.zeros((BV,), tl.int64)
+    for v0 in range(0, V, BV):
+        v = v0 + tl.arange(0, BV)
+        x = tl.load(LG + row * sl + v, mask=v < V, other=mx)
+        d = tl.maximum(x - mx, -clamp)
+        t = (d * l2e64 + (1 << 29)) >> 30
+        e = tl.where(v < V, _exp2_neg(t, T1, T2), 0)
+        ssum += e
+        emx = tl.maximum(emx, e)
+    S = tl.sum(ssum, axis=0)
+    emax = tl.max(emx, axis=0)
+    TOT: tl.constexpr = (1 << PREC)
+    tot = TOT - V
+    # pass 3: sum of frequencies -> remainder; first index of max e
+    fsum = tl.zeros((BV,), tl.int64)
+    first = tl.full((BV,), 1 << 40, tl.int64)
+    for v0 in range(0, V, BV):
+        v = v0 + tl.arange(0, BV)
+        x = tl.load(LG + row * sl + v, mask=v < V, other=mx)
+        d = tl.maximum(x - mx, -clamp)
+        e = _exp2_neg((d * l2e64 + (1 << 29)) >> 30, T1, T2)
+        fsum += tl.where(v < V, 1 + (e * tot) // S, 0)
+        first = tl.minimum(first, tl.where((v < V) & (e == emax), v.to(tl.int64), 1 << 40))
+    rem = TOT - tl.sum(fsum, axis=0)
+    am = tl.min(first, axis=0)
+    # pass 4: CDF[v + 1] = sum_{j <= v} f_j (+ rem from the argmax on)
+    tl.store(CDF + row * sc, 0)
+    carry = tl.zeros((), tl.int64)
+    for v0 in range(0, V, BV):
+        v = v0 + tl.arange(0, BV)
+        x = tl.load(LG + row * sl + v, mask=v < V, other=mx)
+        d = tl.maximum(x - mx, -clamp)
+        e = _exp2_neg((d * l2e64 + (1 << 29)) >> 30, T1, T2)
+        f = tl.where(v < V, 1 + (e * tot) // S, 0) + tl.where(v == am, rem, 0)
+        c = tl.cumsum(f, axis=0) + carry
+        tl.store(CDF + row * sc + 1 + v, c, mask=v < V)
+        carry += tl.sum(f, axis=0)
+
+
+def freqs_cdf(logits, l2e, clamp, prec):
+    """logits (B, V) int64 at F_H -> (B, V+1) int64 CDF; equal to the torch path."""
+    B, V = logits.shape
+    logits = logits.contiguous()
+    cdf = torch.empty((B, V + 1), dtype=torch.int64, device=logits.device)
+    t1, t2 = I.exp_tables_on(logits.device)
+    _freqs_cdf_kernel[(B,)](logits, cdf, t1, t2, V, logits.stride(0), cdf.stride(0), l2e, clamp,
+                            PREC=prec, BV=1024, num_warps=8)
+    return cdf

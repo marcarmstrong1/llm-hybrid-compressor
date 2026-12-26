@@ -72,3 +72,79 @@ def test_exp2_neg_against_mpmath(dev):
     assert (got.double() - want).abs().max() <= 2.0  # table rounding: within 2 units of Q.30
     if dev != "cpu":
         assert torch.equal(got, I.exp2_neg(t))
+
+
+@pytest.mark.skipif(not GPU, reason="set RUN_GPU=1")
+@pytest.mark.parametrize("R,KVH,L", [(4, 8, 1), (4, 8, 37), (7, 2, 300), (4, 3, 1024)])
+def test_attn_decode_kernel_matches_reference(R, KVH, L):
+    from llm_compressor.portable import kernels as K
+    from llm_compressor.portable import model as M
+    torch.manual_seed(L)
+    B, d, S = 3, 64, 1100
+    dev = "cuda"
+    # realistic magnitudes at F_H = 20: q, k up to ~2^7, v up to ~2^5, with outlier rows
+    q = (torch.randn(B, KVH, R, d, dtype=torch.float64) * (1 << 22)).long()
+    q[0, 0, 0] *= 64
+    k = (torch.randn(B, KVH, S, d, dtype=torch.float64) * (1 << 23)).long()
+    k[:, :, 5] *= 100
+    v = (torch.randn(B, KVH, S, d, dtype=torch.float64) * (1 << 21)).long()
+    qq, rq = I.quant_po2(q)
+    kq, rk = I.quant_po2(k)
+    vq, rv = I.quant_po2(v)
+    cl = M.mp_const(lambda mp: mp.log(mp.e, 2) / mp.sqrt(d), 30)
+    lb = I.ceil_sqrt_int(576 * d)
+    ref = M.attend(qq, rq, kq[:, :, :L], rk[:, :, :L], vq[:, :, :L], rv[:, :, :L], None, cl, lb)
+    got = K.attn_decode(qq.to(dev), rq.to(dev), kq.to(torch.int16).to(dev).contiguous(),
+                        rk.to(torch.int8).to(dev).contiguous(), vq.to(torch.int16).to(dev).contiguous(),
+                        rv.to(torch.int8).to(dev).contiguous(), torch.tensor([L], device=dev), cl, lb)
+    assert torch.equal(got.cpu(), ref)
+
+
+def _intlm_stub(**kw):
+    from llm_compressor.portable import model as M
+    lm = object.__new__(M.IntLM)
+    lm.backend, lm.check, lm.use_kernels, lm.l2e = "fp64", True, False, I.log2e_q30()
+    for k, v in kw.items():
+        setattr(lm, k, v)
+    return lm
+
+
+@pytest.mark.skipif(not GPU, reason="set RUN_GPU=1")
+@pytest.mark.parametrize("wbits,bias", [(16, False), (16, True), (8, False)])
+def test_limb_linear_kernel_matches_reference(wbits, bias):
+    from llm_compressor.portable import kernels as K
+    from llm_compressor.portable import model as M
+    torch.manual_seed(wbits + bias)
+    Mr, Kd, N = 70, 900, 333
+    w = (torch.randn(N, Kd) * 0.05).to(torch.bfloat16)
+    w[3, 7] = 4.0                                   # an outlier weight
+    wq, m_c, ke = M.quant_rows(w, wbits)
+    b = M.to_fixed((torch.randn(N) * 0.3).to(torch.bfloat16), M.F_H) if bias else None
+    p = {"W": I.IntWeight(wq, wbits), "m": m_c, "ke": ke, "b": b}
+    x = (torch.randn(Mr, Kd, dtype=torch.float64) * (1 << M.F_H)).long()
+    x[0] *= 300                                     # an outlier row
+    x[1] = 0                                        # an all-zero row
+    x[2, :5] = 1                                    # a tiny row (r = 0)
+    ref = _intlm_stub()._qlinear(x, M.F_H, p)
+    pd = {"W": p["W"].to("cuda"), "m": m_c.cuda(), "ke": ke.cuda(), "b": b.cuda() if bias else None}
+    got = K.limb_linear(x.cuda(), M.F_H, pd, M.F_H)
+    assert torch.equal(got.cpu(), ref)
+
+
+@pytest.mark.skipif(not GPU, reason="set RUN_GPU=1")
+def test_freqs_cdf_kernel_matches_reference():
+    from llm_compressor.portable import kernels as K
+    from llm_compressor.portable import model as M
+    torch.manual_seed(0)
+    B, V = 6, 50001
+    lg = (torch.randn(B, V, dtype=torch.float64) * 4 * (1 << M.F_H)).long()
+    lg[1, 10] = lg[1, 4000] = lg[1].max() + 12345   # exact tie: lowest index gets the remainder
+    lg[2] = 7                                        # flat row
+    lg[3, 20] = lg[3].max() + 1000                   # near-tie: different logits, maybe equal e
+    lg[3, 9] = lg[3, 20] - 1
+    lg[4, 0] = lg[4].max() + (200 << M.F_H)          # everything else hits the clamp
+    lm = _intlm_stub()
+    ref = torch.nn.functional.pad(lm.freqs(lg, 28).cumsum(-1), (1, 0))
+    got = K.freqs_cdf(lg.cuda(), lm.l2e, 32 << M.F_H, 28)
+    assert torch.equal(got.cpu(), ref)
+    assert (ref[:, -1] == 1 << 28).all()

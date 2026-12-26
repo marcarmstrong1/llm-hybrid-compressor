@@ -5,6 +5,7 @@ without it. The GPU comparison runs with RUN_GPU=1 and claims an idle GPU.
 """
 import os
 
+import numpy as np
 import pytest
 
 MODEL = "HuggingFaceTB/SmolLM2-135M"
@@ -61,3 +62,62 @@ def test_gpu_matches_cpu(setup):
     torch, IntLM, cpu, ids = setup
     gpu = IntLM(MODEL, device="cuda", check=True, max_pos=128)
     assert torch.equal(gpu.freqs(gpu.forward_logits(ids)).cpu(), cpu.freqs(cpu.forward_logits(ids)))
+
+
+@pytest.fixture(scope="module")
+def engine(setup):
+    torch, _, cpu, ids = setup
+    from llm_compressor.portable.engine import IntLockstep
+    dev = "cuda" if os.environ.get("RUN_GPU") == "1" else "cpu"
+    return IntLockstep(MODEL, batch=4, device=dev, max_seg_len=128, check=True)
+
+
+def test_step_matches_full_forward(setup, engine):
+    """The KV-cache step gives the full-sequence tables for every prefix (lane 0), on its device."""
+    torch, _, cpu, ids = setup
+    T = 24
+    full = cpu.freqs(cpu.forward_logits(ids[:, :T]))[0]
+    engine._ensure_cache(T)
+    toks = ids[0, :T].to(engine.device)
+    for t in range(T):
+        inp = toks[t].repeat(engine.batch)
+        cdf = engine.step_cdf(inp, t)
+        f = (cdf[:, 1:] - cdf[:, :-1]).cpu()
+        assert torch.equal(f[0], full[t]), f"position {t}"
+        assert torch.equal(f[1], f[0])  # lanes are independent: same input, same table
+
+
+def test_wave_roundtrip_and_cross_device(setup, engine):
+    torch, IntLM, cpu, ids = setup
+    from llm_compressor.portable.engine import IntLockstep
+    text = open(os.path.join(os.path.dirname(__file__), "..", "news_2025.txt"), encoding="utf-8").read()
+    toks = engine.tokenize(text[:3000] + " Ünïcödé — 日本語")
+    segs = [toks[0:40], toks[40:65], toks[65:66], toks[66:100]]
+    words, info = engine.encode_wave(segs, 64)
+    assert engine.decode_wave(words, [len(s) for s in segs], 64) == segs
+    if engine.device.type == "cuda":  # decode the GPU-made wave on the CPU
+        other = IntLockstep(MODEL, batch=4, device="cpu", max_seg_len=128)
+        assert other.decode_wave(words, [len(s) for s in segs], 64) == segs
+        w2, _ = other.encode_wave(segs, 64)
+        assert np.array_equal(np.asarray(w2), np.asarray(words))
+
+
+@pytest.mark.skipif(os.environ.get("RUN_GPU") != "1", reason="set RUN_GPU=1")
+def test_cuda_graph_engine_matches_reference_and_cpu(setup):
+    """The graph-captured GPU step equals the full-sequence CPU reference, and a wave it encodes
+    decodes on the CPU."""
+    torch, _, cpu, ids = setup
+    from llm_compressor.portable.engine import IntLockstep
+    g = IntLockstep(MODEL, batch=4, device="cuda", max_seg_len=128)
+    assert g.use_graph
+    T = 30
+    full = cpu.freqs(cpu.forward_logits(ids[:, :T]))[0]
+    g._ensure_cache(T)
+    toks = ids[0, :T].cuda()
+    for t in range(T):
+        cdf = g.step_cdf(toks[t].repeat(4), t)
+        assert torch.equal((cdf[0, 1:] - cdf[0, :-1]).cpu(), full[t]), f"position {t}"
+    segs = [ids[0, :50].tolist(), ids[0, 50:70].tolist(), ids[0, 70:71].tolist()]
+    words, _ = g.encode_wave(segs, 64)
+    other = IntLockstep(MODEL, batch=4, device="cpu", max_seg_len=128)
+    assert other.decode_wave(words, [len(s) for s in segs], 64) == segs

@@ -279,8 +279,18 @@ Scope follows the 2026-12-25 decision (same-machine first). Cross-hardware deter
       0.9687 / 0.9686; W8 +0.1%). GPU vs CPU tables bit-identical (`bench/portable_bpb.py --xcheck`).
 - [ ] Llama-3.1-8B (head_dim 128, d 4096: recheck the RMSNorm and accumulation bounds) and more corpora.
 - [ ] Spec hash: model id + revision + wbits + `intops.spec_hash()` + RoPE table hash, recorded in the header.
-- [ ] GPU integer engine: a lockstep KV-cache step (B lanes), an integer attention kernel (replacing fp64),
-      fused requantization, CUDA graphs. It must stay bit-identical to `IntLM` (test against it).
+- [x] Spec hzint-1: K/V cache 16-bit with per-(token, kv-head) power-of-two shifts, attention weights Q.15
+      (Llama-1B 0.9119, Qwen-0.5B 0.9686: still bf16 parity).
+- [x] `llm_compressor/portable/engine.py` `IntLockstep`: lockstep KV-cache step with the LockstepLM wave API.
+      Its step equals the full-sequence reference, and a GPU-encoded wave decodes on the CPU (tests).
+- [x] Triton integer decode-attention kernel (`kernels.attn_decode`), bit-exact vs `attend`; CUDA-graph step.
+      Llama-1B B=256: 2260 tok/s at t=8, 1518 at t=1016 (from 1042 / 287 before; bf16 engine ~40K).
+- [x] Fused kernels wired (CUDA, check off): `limb_linear` (activation quant + int8 tensor-core limb GEMM
+      with requantization epilogue) and `freqs_cdf` (remainder to the first max *e*, as in `IntLM.freqs`).
+      Bit-exact vs the reference (tests in `tests/test_intops.py`); graph engine still equals the CPU.
+      Llama-1B B=256: 7398 / 4003 / 2781 tok/s at t = 8 / 512 / 1016 (35 / 64 / 92 ms per step).
+- [ ] Faster attention kernel (int8 limbs on tensor cores; attention is now most of the step and grows
+      with t), then fused rmsnorm / rope / kv_quant / silu.
 - [ ] Container v4 portable flag; cross-device and cross-stack validation.
 
 ---

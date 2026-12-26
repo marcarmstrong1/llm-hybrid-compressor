@@ -71,7 +71,7 @@ def quant_po2(x, qmax=Q16_MAX, dim=-1):
     """Per-slice power-of-two quantization: returns (q, r) with q = round(x / 2^r), |q| <= qmax and
     r >= 0 the smallest shift that fits. r has x's shape with ``dim`` kept as size 1."""
     m = x.abs().amax(dim=dim, keepdim=True)
-    r = (bitlen(m) - bitlen(torch.tensor(qmax))).clamp(min=0)
+    r = (bitlen(m) - int(qmax).bit_length()).clamp(min=0)
     for _ in range(2):  # at most two extra halvings are ever needed
         over = round_shift(m, r) > qmax
         r = r + over.long()
@@ -180,10 +180,21 @@ def _exp_tables():
     return _T1, _T2
 
 
+_DEV_TABLES = {}
+
+
+def exp_tables_on(device):
+    """The exp2 tables on ``device`` (cached, so graph capture never copies host memory)."""
+    key = str(device)
+    if key not in _DEV_TABLES:
+        t1, t2 = _exp_tables()
+        _DEV_TABLES[key] = (t1.to(device), t2.to(device))
+    return _DEV_TABLES[key]
+
+
 def exp2_neg(t):
     """2^(t / 2^20) in Q.30 for t <= 0 (int64), exact table-based. Inputs below -62 * 2^20 give 0."""
-    t1, t2 = _exp_tables()
-    t1, t2 = t1.to(t.device), t2.to(t.device)
+    t1, t2 = exp_tables_on(t.device)
     u = (-t).clamp(min=0)
     n = u >> EXP_FRAC
     f = u & ((1 << EXP_FRAC) - 1)

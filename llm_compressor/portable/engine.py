@@ -1,0 +1,147 @@
+"""Lockstep engine for the portable integer model: B lanes advance one token per step with a KV cache.
+
+Same wave API as ``llm_compressor.v2.engine.LockstepLM`` (encode_wave / decode_wave), so the codec can
+drive either. Each step is pure integer arithmetic (``IntLM.layer``), and the frequency tables are the
+ones ``IntLM.forward_logits`` gives for the same prefix (checked by tests). So an archive encoded on
+one device decodes on any other: GPU or CPU, any vendor or library version.
+"""
+import numpy as np
+import torch
+
+from ..v2 import rans
+from ..v2.container import IntegrityError
+from .model import IntLM
+
+
+class IntLockstep:
+    def __init__(self, model_id, batch=64, device="cuda", wbits=16, max_seg_len=1024, prec=rans.DEFAULT_PREC,
+                 check=False):
+        from transformers import AutoTokenizer
+        self.device = torch.device(device)
+        self.model_id, self.batch, self.wbits, self.prec = model_id, batch, wbits, prec
+        self.cap = max_seg_len
+        self.lm = IntLM(model_id, wbits=wbits, device=device, max_pos=max_seg_len, check=check)
+        self.tokenizer = AutoTokenizer.from_pretrained(model_id)
+        tok = self.tokenizer
+        self.start_id = tok.bos_token_id if tok.bos_token_id is not None else tok.eos_token_id
+        self.family = self.lm.spec
+        self._cache = None
+        self._graph = None
+        self.use_graph = not check  # check mode asserts on device values, which a graph cannot do
+
+    @property
+    def max_seg_len(self):
+        return self.cap
+
+    def tokenize(self, text):
+        return self.tokenizer.encode(text, add_special_tokens=False)  # exactly as LockstepLM
+
+    def detokenize(self, ids):
+        return self.tokenizer.decode(ids, clean_up_tokenization_spaces=False)
+
+    # ------------------------------------------------------------------ cache and step
+    def _new_cache(self, S):
+        lm, B = self.lm, self.batch
+        shp = (B, lm.KVH, S, lm.d)
+        mk = lambda: {"kq": torch.zeros(shp, dtype=torch.int16, device=self.device),  # noqa: E731
+                      "rk": torch.zeros(shp[:-1] + (1,), dtype=torch.int8, device=self.device),
+                      "vq": torch.zeros(shp, dtype=torch.int16, device=self.device),
+                      "rv": torch.zeros(shp[:-1] + (1,), dtype=torch.int8, device=self.device)}
+        return [mk() for _ in lm.layers]
+
+    def _ensure_cache(self, seg_len):
+        if seg_len > self.cap:
+            raise ValueError(f"seg_len {seg_len} > max_seg_len {self.cap}")
+        if self._cache is None or self._cache[0]["kq"].shape[2] < seg_len:
+            self._cache = None
+            self._cache = self._new_cache(seg_len)
+        # stale entries beyond t are never read (attention reads [:t+1]), so no reset is needed
+
+    def _step_eager(self, inp, pos, t=None):
+        lm, B = self.lm, self.batch
+        h = lm.emb[inp]
+        for ly, cache in zip(lm.layers, self._cache):
+            h = lm.layer(h, ly, B, 1, pos, cache=cache, t0=t)
+        logits = lm.head_logits(h, B, 1)[:, 0]
+        if self.device.type == "cuda" and lm.use_kernels and not lm.check:
+            from .kernels import freqs_cdf
+            from .model import F_H
+            return freqs_cdf(logits, lm.l2e, 32 << F_H, self.prec)
+        f = lm.freqs(logits, self.prec)
+        return torch.nn.functional.pad(f.cumsum(-1), (1, 0))
+
+    def step_cdf(self, inp, t):
+        """inp: (B,) int64 tokens at position t. Returns the (B, V+1) int64 CDF for position t+1.
+        On CUDA the whole step is one captured CUDA graph (one capture serves every t); the returned
+        tensor is a static buffer that the next step overwrites."""
+        if self.device.type != "cuda" or not self.use_graph:
+            return self._step_eager(inp, torch.tensor([t], device=self.device), t)
+        if self._graph is None or self._graph_cache is not self._cache:
+            self._capture()
+        self._g_inp.copy_(inp)
+        self._g_pos.fill_(t)
+        self._graph.replay()
+        return self._g_out
+
+    def _capture(self):
+        self._g_inp = torch.full((self.batch,), self.start_id, dtype=torch.int64, device=self.device)
+        self._g_pos = torch.zeros(1, dtype=torch.int64, device=self.device)
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):  # warm-up: compiles the Triton kernels, allocates pools
+            for _ in range(2):
+                self._step_eager(self._g_inp, self._g_pos)
+        torch.cuda.current_stream().wait_stream(s)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            self._g_out = self._step_eager(self._g_inp, self._g_pos)
+        self._graph, self._graph_cache = g, self._cache
+
+    # ------------------------------------------------------------------ waves (as LockstepLM)
+    @torch.inference_mode()
+    def encode_wave(self, segs, seg_len):
+        B, n = self.batch, len(segs)
+        assert 0 < n <= B and all(0 < len(s) <= seg_len for s in segs)
+        T = max(len(s) for s in segs)
+        self._ensure_cache(seg_len)
+        toks = torch.full((B, T), self.start_id, dtype=torch.int64)
+        for j, s in enumerate(segs):
+            toks[j, :len(s)] = torch.tensor(s, dtype=torch.int64)
+        toks = toks.to(self.device)
+        S = torch.empty((T, B), dtype=torch.int64, device=self.device)
+        F = torch.empty((T, B), dtype=torch.int64, device=self.device)
+        inp = torch.full((B,), self.start_id, dtype=torch.int64, device=self.device)
+        for t in range(T):
+            tgt = toks[:, t]
+            cdf = self.step_cdf(inp, t)
+            s = cdf.gather(1, tgt[:, None])[:, 0]
+            S[t] = s
+            F[t] = cdf.gather(1, tgt[:, None] + 1)[:, 0] - s
+            inp = tgt
+        lengths = np.array([len(s) for s in segs])
+        S, F = S[:, :n].cpu().numpy(), F[:, :n].cpu().numpy()
+        active = np.arange(T)[:, None] < lengths[None, :]
+        info_bits = float(-np.log2(F[active] / float(1 << self.prec)).sum())
+        return rans.encode(S, F, lengths, self.prec), info_bits
+
+    @torch.inference_mode()
+    def decode_wave(self, words, lengths, seg_len):
+        B, n = self.batch, len(lengths)
+        T = max(lengths)
+        self._ensure_cache(seg_len)
+        lens = torch.zeros(B, dtype=torch.int64, device=self.device)
+        lens[:n] = torch.tensor(lengths, dtype=torch.int64)
+        active = torch.arange(T, device=self.device)[:, None] < lens[None, :]
+        dec = rans.TorchDecoder(words, n, B, self.device, self.prec)
+        out = torch.empty((T, B), dtype=torch.int64, device=self.device)
+        inp = torch.full((B,), self.start_id, dtype=torch.int64, device=self.device)
+        start = torch.tensor(self.start_id, dtype=torch.int64, device=self.device)
+        for t in range(T):
+            sym = dec.step(self.step_cdf(inp, t), active[t])
+            out[t] = sym
+            inp = torch.where(active[t], sym, start)
+        bad = [j for j in dec.finish() if j < n]
+        if bad:
+            raise IntegrityError(bad)
+        out = out.cpu().numpy()
+        return [out[:L, j].tolist() for j, L in enumerate(lengths)]

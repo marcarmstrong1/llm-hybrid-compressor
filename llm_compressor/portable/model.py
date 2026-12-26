@@ -10,8 +10,8 @@ Number formats (F = fractional bits):
 - residual stream, q/k/v/gate/up/logits: int64, F_H = 20
 - GEMM inputs: 16-bit integers with a per-token power-of-two shift (``intops.quant_po2``)
 - weights: W bits per output row, with an integer row scale (m_c, e_c)
-- K/V cache: F_KV = 8, clamped to 24 bits
-- softmax / CDF: log2-domain fixed point (F 20) and table exp2 in Q.30
+- K/V cache: 16-bit with a per-(token, kv-head) power-of-two shift (same bytes as bf16)
+- softmax / CDF: log2-domain fixed point (F 20) and table exp2 in Q.30; attention weights Q.15
 """
 import math
 
@@ -20,11 +20,42 @@ import torch
 from . import intops as I
 
 F_H = 20
-F_KV = 8
-KV_CLAMP = (1 << 23) - 1
 G_NORM = 10
-PROB_BITS = 16          # attention probabilities: Q.16 (P16 in the width study)
-SPEC = "hzint-0"
+PROB_BITS = 15          # attention probabilities: Q.15, so p * v fits in 31 bits
+SPEC = "hzint-1"
+
+
+def _fp64_mm_limbs(p, w, bits=16):
+    """Exact sum_j p[.., j] * w[.., j, :] for |p| <= 2^15, |w| < 2^31, S <= 2^11 keys: split w into a
+    signed high limb and an unsigned 16-bit low limb so each fp64 matmul stays below 2^53."""
+    lo = w & ((1 << bits) - 1)
+    hi = w >> bits
+    return (I.fp64_bmm(p, hi, 15 + 15 + 12) << bits) + I.fp64_bmm(p, lo, 15 + 16 + 12)
+
+
+def attend(qq, rq, kq, rk, vq, rv, mask, cl, lim_base):
+    """Exact attention for one block of queries against a K/V cache.
+
+    qq, rq: (B, H, T, d), (B, H, T, 1)  query = qq * 2^(rq - F_H)
+    kq, rk: (B, H, S, d), (B, H, S, 1)  key   = kq * 2^(rk - F_H)   (kv heads already repeated)
+    vq, rv: same for values. mask: (T, S) bool or None (all visible).
+    Returns (B, H, T, d) int64 at F_H."""
+    dot = I.fp64_bmm(qq, kq.transpose(-1, -2), 30 + 8)          # |dot| <= 2^30 * d
+    sc = dot << rk.transpose(-1, -2)                             # value sc * 2^(rq - 2 F_H)
+    if mask is not None:
+        sc = sc.masked_fill(~mask, -(1 << 62))
+    delta = sc - sc.amax(-1, keepdim=True)
+    z = (24 - rq).clamp(min=0)                                   # keeps |delta * cl| < 2^52
+    delta = I.round_shift(delta, z)
+    lim = I.round_shift(torch.full_like(rq, lim_base), -(2 * F_H - rq - z))
+    delta = torch.maximum(delta, -lim)                           # natural units >= -24
+    t = I.round_shift(delta * cl, 30 + 2 * F_H - rq - z - 20)    # log2 domain, F 20
+    p = I.round_shift(I.exp2_neg(t), 30 - PROB_BITS)
+    if mask is not None:
+        p = p.masked_fill(~mask, 0)
+    w = vq << rv                                                 # value at F_H; |w| < 2^31 asserted by caller
+    num = _fp64_mm_limbs(p, w)
+    return I.div_round(num, p.sum(-1, keepdim=True))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -162,8 +193,10 @@ class IntLM:
         self.eps60 = mp_const(lambda mp: mp.mpf(cfg.rms_norm_eps), 60)
         self.cl = mp_const(lambda mp: mp.log(mp.e, 2) / mp.sqrt(self.d), 30)       # log2(e)/sqrt(d), Q.30
         self.l2e = I.log2e_q30()
-        self.attn_lim_base = math.ceil(24 * math.sqrt(self.d))  # natural-units clamp of 24 for scores
+        self.attn_lim_base = I.ceil_sqrt_int(576 * self.d)  # ceil(24 sqrt(d)): natural-units clamp of 24
         self.V = cfg.vocab_size
+        self.spec = f"{SPEC}-w{wbits}"
+        self.use_kernels = True
 
     # --- building blocks ---------------------------------------------------------------------
 
@@ -181,6 +214,9 @@ class IntLM:
 
     def _qlinear(self, x_fixed, Fx, p):
         """Quantize a fixed-point activation (F = Fx) per row to 16 bits, then apply the linear."""
+        if self.use_kernels and x_fixed.is_cuda and not self.check:
+            from .kernels import limb_linear
+            return limb_linear(x_fixed, Fx, p, F_H)
         q, r = I.quant_po2(x_fixed)
         return self._linear(q, Fx - r, p)
 
@@ -212,33 +248,77 @@ class IntLM:
         x1, x2 = x[..., :h], x[..., h:]
         return torch.cat([I.round_shift(x1 * c - x2 * s, 30), I.round_shift(x2 * c + x1 * s, 30)], -1)
 
-    def _attention(self, q, k, v):
-        """q: (B, H, T, d) F_H; k, v: (B, KVH, S, d) at F_KV (24-bit). Causal. Returns (B, T, H*d) at F_KV."""
-        B, H, T, d = q.shape
-        S = k.shape[2]
-        rep = H // self.KVH
-        qq, rq = I.quant_po2(q)                                   # value = qq * 2^(rq - F_H)
-        k = k.repeat_interleave(rep, 1)
-        v = v.repeat_interleave(rep, 1)
-        sc = I.fp64_bmm(qq, k.transpose(-1, -2), 15 + 23 + 7)     # (B,H,T,S)
-        mask = torch.ones(T, S, dtype=torch.bool, device=q.device).tril(S - T)
-        sc = sc.masked_fill(~mask, -(1 << 62))
-        smax = sc.amax(-1, keepdim=True)
-        delta = sc - smax
-        # Pre-shift by z so the clamp limit stays small (|delta * cl| < 2^52 for any rq).
-        z = (12 - rq).clamp(min=0)
-        delta = I.round_shift(delta, z)
-        lim = I.round_shift(torch.full_like(rq, self.attn_lim_base), -(F_H + F_KV - rq - z))
-        delta = torch.maximum(delta, -lim)
+    def kv_quant(self, k):
+        """(…, d) at F_H -> (kq, rk): 16-bit plus shift; |kq << rk| < 2^31 is checked in check mode."""
+        kq, rk = I.quant_po2(k)
         if self.check:
-            assert (delta.abs() * self.cl).max() < (1 << 62)
-        t = I.round_shift(delta * self.cl, 30 + F_H + F_KV - rq - z - 20)
-        p = I.round_shift(I.exp2_neg(t), 30 - PROB_BITS)
-        p = p.masked_fill(~mask, 0)
-        num = I.fp64_bmm(p, v, PROB_BITS + 1 + 23 + 11)
-        den = p.sum(-1, keepdim=True)
-        o = I.div_round(num, den)                                  # F_KV
-        return o.transpose(1, 2).reshape(B, T, H * d)
+            assert int(rk.max()) <= 15
+        return kq, rk
+
+    def _attention(self, q, kq, rk, vq, rv, mask):
+        """q: (B, H, T, d) at F_H; cache tensors (B, KVH, S, ·). Returns (B, T, H*d) at F_H.
+        Grouped-query heads are folded into the query axis, so K/V are never repeated."""
+        B, H, T, d = q.shape
+        rep = H // self.KVH
+        qq, rq = I.quant_po2(q)
+        qq = qq.reshape(B, self.KVH, rep * T, d)
+        rq = rq.reshape(B, self.KVH, rep * T, 1)
+        if mask is not None:
+            mask = mask.repeat(rep, 1)
+        o = attend(qq, rq, kq, rk, vq, rv, mask, self.cl, self.attn_lim_base)
+        return o.reshape(B, H, T, d).transpose(1, 2).reshape(B, T, H * d)
+
+    def _attention_decode_kernel(self, q, cache, pos):
+        """Triton integer attention for one query position (equal to ``_attention``, tested)."""
+        from .kernels import attn_decode
+        B, _, H, d = q.shape
+        rep = H // self.KVH
+        qq, rq = I.quant_po2(q[:, 0])                               # (B, H, d)
+        qq = qq.view(B, self.KVH, rep, d)
+        rq = rq.view(B, self.KVH, rep, 1)
+        o = attn_decode(qq, rq, cache["kq"], cache["rk"], cache["vq"], cache["rv"], pos[-1:] + 1,
+                        self.cl, self.attn_lim_base)
+        return o.view(B, 1, H * d)
+
+    def layer(self, h, ly, B, T, pos, cache=None, t0=None):
+        """One decoder layer. h: (B*T, D) at F_H; pos: (T,) device positions.
+
+        cache: dict with kq/rk/vq/rv tensors of shape (B, KVH, S_max, ·), written at ``pos``; None means
+        a full causal sequence. With a cache and T == 1 on CUDA the step is graph-capturable: the
+        attention length comes from ``pos`` on the device. Otherwise ``t0`` (python int) gives the
+        first position."""
+        H, KVH, d = self.H, self.KVH, self.d
+        a = self._rmsnorm(h, ly["in_norm"])
+        q = self._qlinear(a, F_H, ly["q"]).view(B, T, H, d)
+        k = self._qlinear(a, F_H, ly["k"]).view(B, T, KVH, d)
+        v = self._qlinear(a, F_H, ly["v"]).view(B, T, KVH, d)
+        q, k = self._rope(q, pos), self._rope(k, pos)
+        kq, rk = self.kv_quant(k.transpose(1, 2))
+        vq, rv = self.kv_quant(v.transpose(1, 2))
+        fast = cache is not None and T == 1 and h.device.type == "cuda" and self.use_kernels
+        if cache is not None:
+            for name, val in (("kq", kq), ("rk", rk), ("vq", vq), ("rv", rv)):
+                c = cache[name]
+                c.index_copy_(2, pos, val.to(c.dtype))
+        if fast:
+            o = self._attention_decode_kernel(q, cache, pos)
+        else:
+            if cache is None:
+                mask = torch.ones(T, T, dtype=torch.bool, device=h.device).tril()
+            else:
+                S = t0 + T
+                kq, rk, vq, rv = (cache[n][:, :, :S].long() for n in ("kq", "rk", "vq", "rv"))
+                mask = torch.ones(T, S, dtype=torch.bool, device=h.device).tril(t0) if T > 1 else None
+            o = self._attention(q.transpose(1, 2), kq, rk, vq, rv, mask)
+        h = h + self._qlinear(o.reshape(B * T, -1), F_H, ly["o"])
+        a = self._rmsnorm(h, ly["post_norm"])
+        g = self._qlinear(a, F_H, ly["gate"])
+        u = self._qlinear(a, F_H, ly["up"])
+        return h + self._qlinear(self._silu_mul(g, u), F_H, ly["down"])
+
+    def head_logits(self, h, B, T):
+        a = self._rmsnorm(h, self.final_norm)
+        return self._qlinear(a, F_H, self.head).view(B, T, -1)
 
     # --- forward -------------------------------------------------------------------------------
 
@@ -246,27 +326,12 @@ class IntLM:
     def forward_logits(self, tokens):
         """tokens: (B, T) int64 -> logits (B, T, V) int64 at F_H (full-sequence, causal)."""
         B, T = tokens.shape
-        dev = self.device
-        tokens = tokens.to(dev)
-        pos = torch.arange(T, device=dev)
+        tokens = tokens.to(self.device)
+        pos = torch.arange(T, device=self.device)
         h = self.emb[tokens].reshape(B * T, -1)
-        H, KVH, d = self.H, self.KVH, self.d
         for ly in self.layers:
-            a = self._rmsnorm(h, ly["in_norm"])
-            q = self._qlinear(a, F_H, ly["q"]).view(B, T, H, d)
-            k = self._qlinear(a, F_H, ly["k"]).view(B, T, KVH, d)
-            v = self._qlinear(a, F_H, ly["v"]).view(B, T, KVH, d)
-            q, k = self._rope(q, pos), self._rope(k, pos)
-            k = I.round_shift(k, F_H - F_KV).clamp(-KV_CLAMP, KV_CLAMP)
-            v = I.round_shift(v, F_H - F_KV).clamp(-KV_CLAMP, KV_CLAMP)
-            o = self._attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
-            h = h + self._qlinear(o.reshape(B * T, -1), F_KV, ly["o"])
-            a = self._rmsnorm(h, ly["post_norm"])
-            g = self._qlinear(a, F_H, ly["gate"])
-            u = self._qlinear(a, F_H, ly["up"])
-            h = h + self._qlinear(self._silu_mul(g, u), F_H, ly["down"])
-        a = self._rmsnorm(h, self.final_norm)
-        return self._qlinear(a, F_H, self.head).view(B, T, -1)
+            h = self.layer(h, ly, B, T, pos)
+        return self.head_logits(h, B, T)
 
     def freqs(self, logits, prec=28):
         """Integer frequency table per position, summing to 2^prec, every symbol >= 1."""
