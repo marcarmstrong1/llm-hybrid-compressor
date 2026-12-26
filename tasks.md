@@ -212,12 +212,37 @@ Scope follows the 2026-12-25 decision (same-machine first). Cross-hardware deter
       logit grids with a measured error rate. Characterize prefill-vs-step and GPU-A-vs-B mismatch
       rates first if this is picked up.
 
-## Phase 5: Productize
-- [ ] Clean up the CLI (`llm-zip`) and fix the README (it references nonexistent scripts and contains a
-      placeholder citation).
-- [ ] Streaming I/O and bytes-in/bytes-out (the API is currently str-only).
-- [ ] Implement the Scout's lower threshold (τ_min), and stop sending non-UTF-8 data through `str`.
-- [ ] Paper follow-up: a Pareto plot of BPC vs MB/s across models, segment lengths and batch sizes.
+## Phase 5: Productize (2026-12-25)
+- [x] **`hzip` package** (`hzip/`): API `hzip.compress(data, preset=...)` / `hzip.decompress(blob)` /
+      `compress_file` / `compress_stream`; presets `fast` (Qwen2.5-0.5B), `balanced` (Llama-3.2-1B,
+      default), `max` (Llama-3.1-8B). One model resident, cached by decode-relevant settings.
+- [x] **CLI** `hzip compress|decompress|info|bench|presets`: stdin/stdout via `-`, refuses to overwrite
+      without `-f`, deletes partial output on any error, `--verify`, `--allow-stack-mismatch`,
+      `info --check-stack`. Exit codes: 1 error, 2 no idle GPU.
+- [x] **Streaming `.hz` format** (`hzip/stream.py`): independent frames (default 16 MB, cut at a newline
+      or UTF-8 boundary), end record with total length + CRC32 (this also covers RAW/zstd runs, which
+      have no per-run CRC). Memory is bounded by the frame size.
+- [x] Idle-GPU guard moved to `hzip/gpu.py` (raises `NoIdleGPU`; `bench/gpu.py` is a shim). Opt-out
+      `HZIP_IGNORE_GPU_GUARD=1` for dedicated machines, never used here.
+- [x] Packaging: `pyproject.toml` (replaces setup.py), console scripts `hzip` and `llm-zip`. The v1
+      imports in `llm_compressor/__init__.py` are now lazy, so v2 does not need constriction.
+- [x] Tests: `tests/test_hzip.py` (framing on CPU; API, multi-frame, CLI end-to-end including corruption
+      and stdin/stdout on GPU).
+- [x] README rewritten for v2 (the v1 section is kept for reproducing the paper).
+- [x] **Speed profile** (`bench/profile_v2.py`, B=256): the GPU step loop is 92–96% of compress time
+      (tokenize 3.5–6.6%, CPU rANS 0.1%), so CPU/GPU overlap is not worth it. Per-step kernels
+      (Llama-3.2-1B / Qwen2.5-0.5B): GEMM 46% / 46% (the LM head alone is about 15%), attention 35% / 20%
+      (cutlass mem-efficient FMHA; transformers already packs GQA for q_len 1), norm/rope/elementwise
+      12% / 21%, lookup kernel 3.5% / 6%.
+- [x] Evaluated and **not done**:
+      - Vocab-pruned head: the lookup kernel is ≤6%, and pruning needs an escape code to stay lossless.
+      - fp8 (`torch._scaled_mm`, Ada): tensor-wise fp8 GEMM is 1.7x faster than bf16 at M=256, but
+        rowwise scaling is 2.6x *slower* on sm89, and unfused per-tensor activation quantization eats
+        most of the gain except on the LM head. Worth about 20–30% end to end only with a fused
+        activation-quant Triton kernel, at some BPC cost.
+- [ ] Next speed work (kernel projects): flash-decoding (split-K) attention kernel (measured 2x above the
+      KV-bandwidth bound, so about 15% possible); fused fp8 linear layers; multi-GPU wave sharding
+      (needs both GPUs idle to test).
 
 ---
 

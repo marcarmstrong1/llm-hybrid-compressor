@@ -1,13 +1,19 @@
 """Pick an idle GPU, or refuse to run.
 
-Policy (from Marcus): use the RTX 6000s only if they are idle; if a GPU is in use, leave it alone.
-"Idle" means no compute processes, < 1 GiB memory used and < 10% utilization.
+Policy: use a GPU only if it is idle; if it is in use, leave it alone. "Idle" means no compute
+processes, < 1 GiB memory used and < 10% utilization. Set HZIP_IGNORE_GPU_GUARD=1 to skip the check
+(for example on a dedicated machine), or CUDA_VISIBLE_DEVICES plus that flag to pick a GPU yourself.
 
 Call `claim_idle_gpu()` *before* importing torch. It sets CUDA_VISIBLE_DEVICES to the chosen GPU.
+Does not import torch.
 """
 import os
 import subprocess
 import sys
+
+class NoIdleGPU(RuntimeError):
+    """Every GPU is in use by another process (or there is none)."""
+
 
 MAX_MEM_MIB = 1024
 MAX_UTIL_PCT = 10
@@ -34,7 +40,7 @@ def gpu_status():
 _CLAIMED = None
 
 
-def claim_idle_gpu(prefer=None, samples=5, interval_s=2.0):
+def claim_idle_gpu(prefer=None, samples=5, interval_s=2.0):  # noqa: C901
     """Return the index of an idle GPU and pin CUDA_VISIBLE_DEVICES to it, or exit with a message.
 
     Utilization is a trailing average, so a GPU we just finished using can read "busy" for a few
@@ -42,6 +48,8 @@ def claim_idle_gpu(prefer=None, samples=5, interval_s=2.0):
     another process or significant memory.
     """
     global _CLAIMED
+    if os.environ.get("HZIP_IGNORE_GPU_GUARD") == "1":
+        return {"index": None, "name": "unchecked", "idle": None}
     if _CLAIMED is not None:
         # Already claimed by this process (whose own CUDA context now makes that GPU look busy).
         return _CLAIMED
@@ -76,7 +84,7 @@ def claim_idle_gpu(prefer=None, samples=5, interval_s=2.0):
         for g in status:
             print(f"GPU {g['index']} ({g['name']}): {g['mem_mib']} MiB, {g['util']}% -> "
                   f"{'idle' if g['idle'] else 'IN USE'}", file=sys.stderr)
-        sys.exit("No idle GPU; leaving the machine alone.")
+        raise NoIdleGPU("No idle GPU; leaving the machine alone.")
     g = idle[0]
     os.environ["CUDA_VISIBLE_DEVICES"] = str(g["index"])
     os.environ["HZ_GPU_CLAIMED"] = str(g["index"])  # inherited by our child processes

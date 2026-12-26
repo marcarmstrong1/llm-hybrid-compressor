@@ -19,6 +19,9 @@ model, keeping BPC on *unseen* text close to the paper. See `tasks.md`.
 
 ## Layout
 
+- `hzip/`: **the user-facing package**: API (`hzip.compress/decompress`), presets, `.hz` stream
+  frames (`stream.py`), CLI (`cli.py`, console script `hzip`) and the idle-GPU guard (`gpu.py`; `bench/gpu.py`
+  is a shim). Packaging is `pyproject.toml`.
 - `llm_compressor/v2/`: **the new codec**. `codec.py` (`HybridV2`, bytes to bytes), `engine.py`
   (`LockstepLM`, the batched lockstep model runner with eager/graph/inductor modes and optional
   `attn_bucket` attention-length bucketing), `fused.py` (Triton logits → rANS lookup kernel,
@@ -75,7 +78,7 @@ model, keeping BPC on *unseen* text close to the paper. See `tasks.md`.
 ## Environment
 
 - 2x NVIDIA RTX 6000 Ada (48 GB each). **Use a GPU only if it is idle**; never touch one that has
-  another process on it. Every GPU entry point calls `bench/gpu.py:claim_idle_gpu()` before importing
+  another process on it. Every GPU entry point calls `claim_idle_gpu()` (`hzip/gpu.py`; never set `HZIP_IGNORE_GPU_GUARD` here) before importing
   torch.
 - `.venv`: Python 3.12, torch 2.16 + transformers 5.x, for new work. `.venv-v1`: transformers 4.57, to
   run the original `llm_compressor/` unchanged (its `StaticCache` call uses the 4.x API). Pins are in
