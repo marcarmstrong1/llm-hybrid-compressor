@@ -271,7 +271,10 @@ Scope follows the 2026-12-25 decision (same-machine first). Cross-hardware deter
 - [x] Fake-quant probe: W8A8 + int8 LM head + int8 Q/K/V + 2^-16 softmax grid costs +0.6% BPC
       (Llama-3.2-1B) and +2.1% (Qwen2.5-0.5B) on unseen arXiv (`bench/w8a8_probe.py`,
       `bench/int_attn_probe.py`).
-- [ ] Simulate fixed-point RMSNorm / SiLU / RoPE / exp; K smoothing for Qwen; calibrated scales; 8B.
+- [x] Width sweep (`bench/int_width_probe.py`): W8 A12–16 QKV12–16 = +0.1%; W16A16 = bf16 exactly (both
+      models). Decision: the portable mode must keep bf16 BPC and run on CPU and any GPU. 16-bit uses int8
+      limb GEMMs (exact).
+- [ ] Simulate fixed-point RMSNorm / SiLU / RoPE / exp at the chosen widths; Llama-3.1-8B; more corpora.
 - [ ] Integer reference model (exact, CPU) and quantized-model format plus hash.
 - [ ] GPU integer engine (int8 tensor-core GEMMs, integer-only Triton kernels), bit-identical to the reference.
 - [ ] Container v4 portable flag; cross-device and cross-stack validation.

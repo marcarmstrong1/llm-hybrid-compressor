@@ -23,12 +23,13 @@ def qattn(module, q, k, v, attention_mask, dropout=0.0, scaling=None, **kw):
     return o.transpose(1, 2).to(torch.bfloat16).contiguous(), None
 AttentionInterface.register("qattn", qattn)
 
-mid, path, nb = sys.argv[1], sys.argv[2], int(sys.argv[3])
-data = open(path, "rb").read()[:nb]
-tok = AutoTokenizer.from_pretrained(mid); ids = torch.tensor(tok(data.decode("utf-8", "ignore"))["input_ids"])
-for pb in (16, 12, 8):
-    PBITS["v"] = pb
-    m = AutoModelForCausalLM.from_pretrained(mid, dtype=torch.bfloat16, device_map="cuda", attn_implementation="qattn").eval()
-    wp.swap(m, 8, False)
-    print(f"{mid.split('/')[-1]:16s} W8A8+head8+QKV8+P{pb:<3d} {wp.bpb(m, ids, len(data)):.4f} bpb", flush=True)
-    del m; torch.cuda.empty_cache()
+if __name__ == "__main__":
+    mid, path, nb = sys.argv[1], sys.argv[2], int(sys.argv[3])
+    data = open(path, "rb").read()[:nb]
+    tok = AutoTokenizer.from_pretrained(mid); ids = torch.tensor(tok(data.decode("utf-8", "ignore"))["input_ids"])
+    for pb in (16, 12, 8):
+        PBITS["v"] = pb
+        m = AutoModelForCausalLM.from_pretrained(mid, dtype=torch.bfloat16, device_map="cuda", attn_implementation="qattn").eval()
+        wp.swap(m, 8, False)
+        print(f"{mid.split('/')[-1]:16s} W8A8+head8+QKV8+P{pb:<3d} {wp.bpb(m, ids, len(data)):.4f} bpb", flush=True)
+        del m; torch.cuda.empty_cache()

@@ -81,6 +81,61 @@ Fake-quant probe (float simulation of the integer rounding), 300 KB of unseen ar
 
 Scripts: `bench/w8a8_probe.py`, `bench/int_attn_probe.py` (e.g. `... bench/data/unseen/arxiv_2026_12.txt 300000`).
 
+## Keeping compression the same (decided 2026-12-26)
+
+**Requirement:** the portable mode must match the bf16 BPC. It is a separate mode, the default
+stays as it is, and it must decode on CPU and on any GPU.
+
+Integer arithmetic is exact at *any* width, not just 8 bits, so precision is a dial. Width sweep
+(`bench/int_width_probe.py`, same 300 KB of arXiv, quantized linears computed in fp32 so wide grids
+are not re-rounded to bf16; softmax P on a 2^-16 grid):
+
+| config | Llama-3.2-1B | Qwen2.5-0.5B |
+|---|---:|---:|
+| bf16 (today) | 0.9120 | 0.9687 |
+| W8 A8 QKV8 | 0.9175 (+0.6%) | 0.9884 (+2.0%) |
+| W8 A16 QKV8 | 0.9133 | 0.9798 |
+| W8 A12 QKV12 | 0.9129 (+0.1%) | 0.9696 (+0.1%) |
+| W8 A16 QKV16 | 0.9128 (+0.1%) | 0.9694 (+0.1%) |
+| W16 A16 QKV16 | **0.9119 (±0)** | **0.9687 (±0)** |
+
+Findings:
+- The 8-bit loss is almost all in the **activations and Q/K/V**, not the weights. 12–16-bit
+  activations bring it to +0.1%; 16-bit weights close the last 0.1%.
+- No integer GPU hardware does 16-bit products, but limb splitting makes them exact on int8
+  tensor cores. A 16-bit activation is `hi·2^8 + lo`, giving two int8 GEMMs (lo as an unsigned
+  limb, or signed with an offset), combined in int32/int64 with shifts. Every partial product is
+  exact, so the result is too. This is the Ozaki-scheme idea (FP64 emulated on int8 tensor cores),
+  used here for exactness rather than FP64.
+- Cost: int8 tensor cores run at about 2x FP16 on Ada/Ampere/Hopper.
+  - W8A16 = 2 int8 GEMMs, about the same GEMM time as bf16 today, with half the weight bytes.
+  - W16A16 = 4 int8 GEMMs, about 2x the GEMM time (GEMM was 46% of the step, so roughly 1.5x the
+    step).
+- int32 overflow: a 16×8-bit limb product summed over K = 14336 (8B MLP) is at most
+  255·127·14336 ≈ 4.6e8 < 2^31, safe per limb. Combine limbs in int64.
+- CPU: the same integer GEMMs map to VNNI / AMX-INT8 (x86) and SDOT/I8MM (Arm), and are exact there
+  as well. NumPy int64 matmul is the slow, always-correct reference.
+
+Other ways to keep BPC, if a narrower width is wanted later for speed:
+1. **Calibration** (SmoothQuant scaling, per-channel K, GPTQ-style weight rounding): usually halves
+   the 8-bit loss. Cheap.
+2. **A bigger model at the same speed.** int8 halves weight and KV bytes, so a portable Llama-3.2-3B
+   could run near the bf16 1B's speed and beat its BPC. Measure.
+3. **Quantization-aware fine-tuning** (distill from the bf16 model on generic text, never on test
+   corpora). This can recover W8A8 to near bf16, but it means a custom checkpoint to host and version.
+
+**Proposed portable preset:** W8A16 with QKV16 (≈ +0.1%) as the speed point, and W16A16 as the
+"identical to bf16" point. Pick after measuring the real kernels.
+
+## Validation hardware
+
+Colab is available (user, 2026-12-26). It offers T4 (sm75, Turing: no bf16, has int8 tensor
+cores), L4 (sm89, a different Ada die from ours) and A100 (sm80), plus its x86 CPU, all with
+different drivers and CUDA versions from this machine. Test matrix: encode here, then decode on each
+Colab GPU and on CPU. Also decode Colab-made archives here, and run the bf16 mode as the negative
+control (expected: `StackMismatchError`, and with `allow_stack_mismatch` an `IntegrityError`, not
+silent corruption).
+
 ## Plan
 
 1. **Finish the accuracy study (cheap, float simulation):**
@@ -89,7 +144,8 @@ Scripts: `bench/w8a8_probe.py`, `bench/int_attn_probe.py` (e.g. `... bench/data/
    - calibrated scales (SmoothQuant-style, with static or per-token activation scales);
    - all presets, including 8B.
 
-   Go/no-go: ≤2% BPC loss for `balanced`.
+   Go/no-go: equal BPC (within 0.2%) for `balanced` at W8A16 or W16A16 (see the section on keeping
+   compression the same).
 2. **Integer reference model** in NumPy/PyTorch int64. It is slow but exact, and it is the
    specification. Define the quantized model format (int8 weights, scales as integer multiplier
    plus shift), with its hash recorded in the header.
@@ -115,6 +171,6 @@ Scripts: `bench/w8a8_probe.py`, `bench/int_attn_probe.py` (e.g. `... bench/data/
 
 - Is the fixed-point softmax normalizer (a division) exact enough with integer reciprocal plus
   shift? It must be *deterministic*, not *accurate*; any fixed rule is fine.
-- int8 vs int16 activations for the most sensitive layers (down_proj inputs often have outliers).
+- Mixed widths: 16-bit only where it matters (Q/K/V, down_proj input), 8-bit elsewhere.
 - Does `torch._int_mm` behave the same across versions? Integer GEMM is exact, so yes as long as
   int32 never overflows: |sum| ≤ 127·127·K, K ≤ 14336 for 8B → 2.3e8 < 2^31. OK.
