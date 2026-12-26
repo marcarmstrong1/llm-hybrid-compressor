@@ -1,5 +1,10 @@
 # Portable archives: design notes (draft, 2026-12-26)
 
+> **Status (2026-12-26): the integer reference model works.** `llm_compressor/portable/` (spec
+> `hzint-0`, Llama and Qwen2 families) matches bf16 compression exactly and gives bit-identical
+> frequency tables on GPU (int8 tensor cores) and CPU (fp64 BLAS). See "Integer reference model"
+> below. The engine, container and cross-machine tests are next.
+
 **Goal:** an `.hz` archive made on one machine decodes on any other supported machine. Today it
 decodes only on the same GPU model with the same software stack (`StackMismatchError` otherwise).
 
@@ -127,6 +132,41 @@ Other ways to keep BPC, if a narrower width is wanted later for speed:
 **Proposed portable preset:** W8A16 with QKV16 (≈ +0.1%) as the speed point, and W16A16 as the
 "identical to bf16" point. Pick after measuring the real kernels.
 
+## Integer reference model (built 2026-12-26)
+
+`llm_compressor/portable/intops.py` holds the exact primitives:
+- power-of-two activation quantization;
+- int8-limb GEMMs via `torch._int_mm`, and an fp64 GEMM whose integer operands keep it exact;
+- integer isqrt, bitlen and division;
+- a two-level exp2 table in Q.30, built with mpmath and hashed.
+
+`llm_compressor/portable/model.py` holds `IntLM`. It converts the bf16 checkpoint to integers
+**exactly from its bits** (frexp; no float rounding), so any machine derives the identical integer
+model from the Hugging Face checkpoint, and there is no converted file to host. Formats:
+- residual stream: int64 at 2^-20;
+- GEMM inputs: 16-bit with per-token power-of-two shifts;
+- weights: 16 or 8 bits per output row;
+- K/V: 2^-8 fixed point, 24 bits;
+- RoPE: mpmath tables;
+- RMSNorm: integer isqrt;
+- SiLU and softmax: the exp2 table;
+- output: an integer frequency table summing to 2^28.
+
+Measured on 300 KB of unseen arXiv (`bench/portable_bpb.py`, 1024-token windows). Integer = real
+code length from the integer frequency tables (prec 28):
+
+| model | bf16 cross-entropy | integer W16 | integer W8 |
+|---|---:|---:|---:|
+| Llama-3.2-1B | 0.9120 | **0.9120** | 0.9129 |
+| Qwen2.5-0.5B | 0.9687 | **0.9686** | 0.9693 |
+
+GPU (int8-limb GEMMs, `--check` asserting every overflow bound) vs CPU (fp64 GEMMs): identical
+frequency tables on 512 tokens for both models (`--xcheck 512`). `tests/test_portable.py` checks
+valid tables, CPU limb vs fp64, prefix consistency and GPU vs CPU (SmolLM2-135M).
+
+Unoptimized speed: about 800–1100 tok/s in full-sequence mode (no KV cache, no batching, fp64
+attention), against about 40K tok/s for the bf16 engine. The engine work is next.
+
 ## Validation hardware
 
 Colab is available (user, 2026-12-26). It offers T4 (sm75, Turing: no bf16, has int8 tensor
@@ -138,7 +178,7 @@ silent corruption).
 
 ## Plan
 
-1. **Finish the accuracy study (cheap, float simulation):**
+1. ~~**Finish the accuracy study**~~ (done: the real integer model matches bf16; see above).
    - fixed-point RMSNorm, SiLU, RoPE and exp;
    - K smoothing for Qwen;
    - calibrated scales (SmoothQuant-style, with static or per-token activation scales);
@@ -146,8 +186,8 @@ silent corruption).
 
    Go/no-go: equal BPC (within 0.2%) for `balanced` at W8A16 or W16A16 (see the section on keeping
    compression the same).
-2. **Integer reference model** in NumPy/PyTorch int64. It is slow but exact, and it is the
-   specification. Define the quantized model format (int8 weights, scales as integer multiplier
+2. ~~**Integer reference model**~~ (done: `llm_compressor/portable/`, torch integer ops on CPU and
+   GPU). It is slow but exact, and it is the specification. Define the quantized model format (int8 weights, scales as integer multiplier
    plus shift), with its hash recorded in the header.
 3. **GPU integer engine:**
    - `torch._int_mm` / int8 tensor cores for GEMMs;

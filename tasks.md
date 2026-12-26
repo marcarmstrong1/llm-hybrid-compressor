@@ -274,9 +274,13 @@ Scope follows the 2026-12-25 decision (same-machine first). Cross-hardware deter
 - [x] Width sweep (`bench/int_width_probe.py`): W8 A12–16 QKV12–16 = +0.1%; W16A16 = bf16 exactly (both
       models). Decision: the portable mode must keep bf16 BPC and run on CPU and any GPU. 16-bit uses int8
       limb GEMMs (exact).
-- [ ] Simulate fixed-point RMSNorm / SiLU / RoPE / exp at the chosen widths; Llama-3.1-8B; more corpora.
-- [ ] Integer reference model (exact, CPU) and quantized-model format plus hash.
-- [ ] GPU integer engine (int8 tensor-core GEMMs, integer-only Triton kernels), bit-identical to the reference.
+- [x] Integer reference model `llm_compressor/portable/` (spec hzint-0, Llama and Qwen2): exact bf16 → int
+      conversion from bits, all-integer forward. Real BPC equals bf16 (Llama-1B 0.9120 / 0.9120, Qwen-0.5B
+      0.9687 / 0.9686; W8 +0.1%). GPU vs CPU tables bit-identical (`bench/portable_bpb.py --xcheck`).
+- [ ] Llama-3.1-8B (head_dim 128, d 4096: recheck the RMSNorm and accumulation bounds) and more corpora.
+- [ ] Spec hash: model id + revision + wbits + `intops.spec_hash()` + RoPE table hash, recorded in the header.
+- [ ] GPU integer engine: a lockstep KV-cache step (B lanes), an integer attention kernel (replacing fp64),
+      fused requantization, CUDA graphs. It must stay bit-identical to `IntLM` (test against it).
 - [ ] Container v4 portable flag; cross-device and cross-stack validation.
 
 ---

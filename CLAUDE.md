@@ -32,6 +32,11 @@ model, keeping BPC on *unseen* text close to the paper. See `tasks.md`.
   parameter count. Current picks: Qwen2.5-0.5B (fastest) and Llama-3.2-1B (balanced), both at B=256;
   Llama-3.1-8B for the best BPC. Pareto table: `python bench/pareto.py`.
 
+- `llm_compressor/portable/`: **portable integer model** (spec `hzint-0`). `intops.py` holds the exact
+  primitives (int8-limb GEMMs via `torch._int_mm`, fp64 GEMMs with integer operands below 2^53, an
+  mpmath exp2 table); `model.py` holds `IntLM`, an all-integer Llama/Qwen2 forward whose frequency
+  tables are identical on every CPU and GPU. Never introduce a float op whose rounding matters there.
+  Every change must keep `tests/test_portable.py` passing (GPU == CPU). Design: `docs/PORTABILITY.md`.
 - `llm_compressor/core.py`: `OptimizedLLMCompressor`. Loads the model, quantizes logits ("grid snap"), and
   runs the serial token-by-token encode and decode with `constriction` RangeEncoder/Decoder.
 - `llm_compressor/hybrid.py`: `HybridCompressor`. Splits input into 2048-*byte* blocks, routes each through
