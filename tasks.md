@@ -244,6 +244,19 @@ Scope follows the 2026-12-25 decision (same-machine first). Cross-hardware deter
       KV-bandwidth bound, so about 15% possible); fused fp8 linear layers; multi-GPU wave sharding
       (needs both GPUs idle to test).
 
+## Phase 6: Paper follow-up (SOTA check done 2026-12-25, see `bench/SOTA.md`)
+- [x] Literature check (ts_zip, Nov 2026 Invocation Bottleneck, Oct 2026 High-Throughput, Nacrith,
+      Llamazip, FineZip).
+- [x] ts_zip measured head to head (`TsZip` adapter in `bench/adapters.py`; needs TSZIP_DIR and
+      TSZIP_LIB). It is faster (4–8.5x) but less dense, and **not reproducible on full enwik8 here**
+      (1 of 6 decodes correct).
+- [x] hzip `fast` on full enwik8: 0.902 BPC (ts_zip 1.106, Nacrith 0.939) at 95 KB/s; round trip
+      OK across processes and the archive is reproducible.
+- [ ] Confirm the ts_zip failure on another GPU or driver; run the Nov 2026 paper's code on the same
+      files.
+- [ ] Batch-invariant kernels for portable archives.
+- [ ] Large-file throughput: cap the segment length under 16 MB frames.
+
 ---
 
 ## Decisions (2026-12-25)

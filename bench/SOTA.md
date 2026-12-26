@@ -1,0 +1,71 @@
+# State of the art check (2026-12-25)
+
+Question: is Hybrid-LLM v2 (`hzip`) still state of the art, and is a follow-up paper justified?
+
+## Measured head to head on this machine
+
+One RTX 6000 Ada (GPU 0, idle), same files, same harness (`bench/run.py`, tag `sota`; hzip rows from
+`sweep-p3` / `large-p3` and the CLI run below). Throughput = min(compress, decompress).
+
+| file | ts_zip (RWKV 169M) | hzip `fast` (Qwen2.5-0.5B) | hzip `balanced` (Llama-3.2-1B) | brotli-11 |
+|---|---:|---:|---:|---:|
+| news_2025 (14.5 KB, unseen) | 0.938 BPC, 8 KB/s | 0.943, 10 KB/s¹ | **0.819**, 7 KB/s¹ | 2.625 |
+| arXiv Dec-2026 (1.38 MB, unseen) | 1.185, **604 KB/s** | 0.994, 139 KB/s | **0.930**, 81 KB/s | 2.340 |
+| enwik8 first 1 MB | 1.115, 459 KB/s | 0.935, 69 KB/s | **0.808**, 75 KB/s | 2.248 |
+| enwik8 first 10 MB | 1.146, 689 KB/s | 0.919, 82 KB/s² | **0.772**, 45 KB/s² | 2.164 |
+| enwik8 (100 MB) | 1.106 (matches the published 13,825,741 B), ~668 KB/s, **decode failed 5 of 6 times** | **0.902**, 95 KB/s, round trip OK, archive reproducible | – | – |
+
+¹ Tiny files cannot fill the batch (ts_zip is slow there too). ² B=1024 / B=512 runs. hzip speed
+varies with the auto-chosen segment length (see item 4 at the end).
+
+**ts_zip reproducibility** (`bench/tszip_determinism.json`): on full enwik8, two compressions
+of the same input gave different archives, and only 1 of 6 decodes was correct. Failures started at
+different bytes on each attempt (as early as byte 4,466). This happened with both the current CUDA 12
+cuBLAS (12.9) and an early-2024 one (12.3), on driver 595.99. The four smaller files round-tripped.
+The cause (ts_zip's own kernels or this driver/GPU) is unknown. ts_zip advertises results that do not
+depend on the GPU, and on this machine it was not reproducible even on one GPU. Report this carefully,
+as observed on one machine; ideally confirm on a second GPU or driver.
+
+hzip is byte-identical across repeated runs and processes, and round-trips the 100 MB file
+(`bench/determinism.py` for the controlled study; the integrity checks catch divergence).
+
+## Published systems (not rerun here)
+
+| system | model | reported | speed | notes |
+|---|---|---|---|---|
+| Invocation Bottleneck (Yan et al., arXiv 2611.05871, Nov 2026) | Qwen2.5-0.5B, B=256, H100 | Wiki 0.88, Code 0.58 bpb | MSMC+AC n=1: 81 KB/s enc / 43 KB/s dec | Lockstep B streams, GPU-side coding, **batch-invariant kernels** (encoder and decoder match across shapes). Numbers from a partial read: verify against the PDF |
+| High-Throughput LLM Compression (Adams et al., arXiv 2610.17586, Oct 2026) | Qwen2.5-0.5B, A100 | text8 ratio ~7.05 (≈1.13 bpb) | ~35 KB/s compress (headline 181 KB/s); no decode figure | Inconsistent tables; determinism not addressed |
+| Nacrith (Tacconelli, arXiv 2602.19626, Feb 2026) | SmolLM2-135M + n-gram mixing | enwik8 0.939, alice29 0.918 | ~20–30 tokens/s (GTX 1050 Ti) | Same-stack determinism |
+| ts_zip (Bellard, 2024) | RWKV 169M q8 | enwik8 1.106, enwik9 1.084 | "up to 1 MB/s" (RTX 4090) | See the measurements above |
+| cmix / nncp (LTCB) | online-trained | enwik8 ≈1.17–1.19 (as cited by Nacrith) | very slow | |
+
+## Assessment
+
+- **Density:** at equal or smaller cost, hzip is the densest measured: enwik8 0.902 (`fast`) vs 0.939
+  (Nacrith) and 1.106 (ts_zip). `balanced`/`max` go lower (0.77 / ~0.61 on enwik8 prefixes). Caveat:
+  Wikipedia is in all of these models' training data, so the **unseen** sets (news, arXiv 2026) are the
+  fair comparison. On arXiv, hzip beats ts_zip by 16% (`fast`) and 22% (`balanced`). On news, `fast`
+  ties ts_zip (0.943 vs 0.938) and `balanced` is 13% better.
+- **Speed:** on files of 1 MB and up, ts_zip is 4–8.5x faster at 16–27% worse BPC (on 14.5 KB, hzip
+  `fast` is slightly faster). Among transformer-based arithmetic-coding
+  systems, hzip `fast` (139–157 KB/s on an RTX 6000 Ada) is faster than the best published 2026 numbers
+  for the same model and batch (81 / 43 KB/s on an H100).
+- **Reliability:** hzip's measured same-machine determinism plus divergence detection is a real
+  differentiator against ts_zip as measured here. It does not offer portability across machines; the
+  Nov 2026 paper's batch-invariant kernels are the route to that.
+- **Not novel on its own:** lockstep batched streams with GPU-side coding also appear in the Nov 2026
+  paper.
+
+**Paper verdict:** a follow-up is defensible if framed as (1) the Pareto frontier for practical LLM
+archival (the fastest transformer AC system measured; `balanced`/`max` denser than ts_zip on every
+  file, `fast` on all but the 14.5 KB news file); (2) a determinism
+and integrity study, with the free rANS end-state check, the hidden global-flag and CUDA-graph
+hazards, and the ts_zip reproducibility failure; (3) the v1 reproduction findings. It is **not**
+defensible as "fastest LLM compressor" (ts_zip) or as "first batched LLM compressor".
+
+## To strengthen before writing
+1. Confirm the ts_zip failure on another GPU or driver (GPU 1 when idle; a different machine).
+2. Run the Nov 2026 paper's public code on this GPU on the same files.
+3. Add batch-invariant kernels (cross-shape and cross-GPU determinism) so hzip is also portable.
+4. Tune the throughput for large files (a segment cap around 1024 under 16 MB frames; enwik8 ran at
+   95 KB/s against 139 on 1.4 MB).

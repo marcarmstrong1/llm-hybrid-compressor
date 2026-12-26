@@ -93,6 +93,50 @@ class HybridV2Adapter(Codec):
         return self.codec.params()
 
 
+class TsZip(Codec):
+    """Fabrice Bellard's ts_zip (RWKV 169M, external binary), run as a subprocess on the claimed GPU.
+
+    Set TSZIP_DIR to the unpacked release and, if no system CUDA 12 cuBLAS exists, TSZIP_LIB to a
+    directory with libcublasLt.so (CUDA 12). Timings include ts_zip's own model load per call;
+    `last_stats` also records the speed ts_zip itself reports.
+    """
+    name = "ts_zip"
+    uses_gpu = True
+
+    def __init__(self, **_ignored):
+        import os
+        self.dir = os.environ["TSZIP_DIR"]
+        self.env = dict(os.environ)
+        if os.environ.get("TSZIP_LIB"):
+            self.env["LD_LIBRARY_PATH"] = os.environ["TSZIP_LIB"]
+        self.last_stats = {}
+
+    def _run(self, mode, data):
+        import re
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as d:
+            src, dst = Path(d) / "in", Path(d) / "out"
+            src.write_bytes(data)
+            p = subprocess.run([f"{self.dir}/ts_zip", "--cuda", mode, str(src), str(dst)], env=self.env,
+                               capture_output=True, text=True)
+            if p.returncode != 0:
+                raise RuntimeError(f"ts_zip {mode} failed: {p.stderr[-500:]}")
+            m = re.search(r"speed=(\d+) bytes/s", p.stdout + p.stderr)
+            self.last_stats[f"{mode}_reported_Bps"] = int(m.group(1)) if m else None
+            return dst.read_bytes()
+
+    def compress(self, data):
+        return self._run("c", data)
+
+    def decompress(self, blob):
+        return self._run("d", blob)
+
+    def params(self):
+        return {"model": "RWKV-169M-v4-q8 (ts_zip 2024-03-02)"}
+
+
 CPU_CODECS = {c.name: c for c in (Zstd19, Xz9e, Brotli11)}
-GPU_CODECS = {HybridV1.name: HybridV1, HybridV2Adapter.name: HybridV2Adapter}
+GPU_CODECS = {HybridV1.name: HybridV1, HybridV2Adapter.name: HybridV2Adapter, TsZip.name: TsZip}
 ALL_CODECS = {**CPU_CODECS, **GPU_CODECS}
