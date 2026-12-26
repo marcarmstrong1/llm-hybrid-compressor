@@ -77,3 +77,27 @@ def test_gpu_roundtrip(gpu_codec, case):
         pytest.skip("hybrid-v1 is text-only")
     data = CASES[case]
     assert gpu_codec.decompress(gpu_codec.compress(data)) == data
+
+
+# "graph" shares the "eager" fingerprint family, so it must produce byte-identical archives. A model
+# whose step keeps host-side state (e.g. a sliding-window cache position in a Python int) breaks
+# this silently: graph archives still round-trip in graph mode but are wrong, and fail under eager.
+EQUIV_MODELS = os.environ.get("V2_EQUIV_MODELS", "meta-llama/Llama-3.2-1B-Instruct").split(",")
+EQUIV_TEXT = ("The committee met on Tuesday to review the proposal. " * 3
+              + "Ünïcödé — résumé, naïve café; 数据压缩 and emoji 🙂. " + CASES["ascii"].decode("latin-1")
+              ).encode()
+
+
+@pytest.mark.parametrize("model", EQUIV_MODELS)
+@pytest.mark.parametrize("cdf", ["torch", "triton"])
+def test_graph_matches_eager(model, cdf):
+    if os.environ.get("RUN_GPU") != "1":
+        pytest.skip("set RUN_GPU=1 to run GPU codecs")
+    from gpu import claim_idle_gpu
+    claim_idle_gpu()
+    archives = {}
+    for mode in ("eager", "graph"):
+        codec = GPU_CODECS["hybrid-v2"](model=model, batch=4, mode=mode, cdf=cdf)
+        archives[mode] = codec.compress(EQUIV_TEXT)
+        del codec
+    assert archives["eager"] == archives["graph"]

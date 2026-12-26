@@ -14,7 +14,7 @@ os.environ.setdefault("USE_HUB_KERNELS", "NO")
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
 from transformers import AutoModelForCausalLM, AutoTokenizer, StaticCache  # noqa: E402
-from transformers.cache_utils import StaticLayer  # noqa: E402
+from transformers.cache_utils import StaticLayer, StaticSlidingWindowLayer  # noqa: E402
 
 from . import rans  # noqa: E402
 from .container import crc32  # noqa: E402
@@ -88,8 +88,19 @@ class LockstepLM:
         return self.tokenizer.decode(ids, clean_up_tokenization_spaces=False)
 
     # ------------------------------------------------------------ model step
+    @property
+    def max_seg_len(self):
+        """Longest segment this engine supports: the smallest sliding window, if the model has
+        sliding-window layers (see `_ensure_cache`), else unlimited."""
+        cfg = self.model.config.get_text_config()
+        types = getattr(cfg, "layer_types", None) or []
+        sw = getattr(cfg, "sliding_window", None)
+        return sw if sw and any("sliding" in t for t in types) else None
+
     def _ensure_cache(self, seg_len):
         if self.cache is None or self.cache_len != seg_len:
+            if self.max_seg_len is not None and seg_len > self.max_seg_len:
+                raise ValueError(f"seg_len {seg_len} exceeds the sliding window {self.max_seg_len}")
             self.cache = StaticCache(config=self.model.config, max_cache_len=seg_len)
             # Allocate eagerly: lazily-created buffers would live in the CUDA-graph pool when compiled.
             cfg = self.model.config.get_text_config()
@@ -97,9 +108,17 @@ class LockstepLM:
             self.cache.early_initialization(
                 batch_size=self.batch, num_heads=cfg.num_key_value_heads, head_dim=head_dim,
                 dtype=self.dtype, device=torch.device(self.device))
+            for layer in self.cache.layers:
+                # A sliding-window layer tracks its position in a Python int, which a CUDA graph
+                # would freeze at capture time. With seg_len <= window the window never truncates,
+                # so it is exactly a full static layer. Swap in every mode so eager == graph.
+                if isinstance(layer, StaticSlidingWindowLayer):
+                    layer.__class__ = StaticLayer
             if self.attn_bucket:
                 for layer in self.cache.layers:
-                    layer.__class__ = BucketedStaticLayer
+                    # Only plain full-attention layers; sliding-window layers keep their own logic.
+                    if type(layer) is StaticLayer:
+                        layer.__class__ = BucketedStaticLayer
             self.cache_len = seg_len
             self._positions = torch.arange(seg_len, device=self.device)
             self._initialized = False

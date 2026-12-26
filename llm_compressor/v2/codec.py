@@ -42,6 +42,7 @@ class HybridV2:
 
     def params(self):
         return {"model": self.model_id, "batch": self.batch, "seg_len": self.seg_len,
+                "max_seg_len": self.max_seg_len,
                 "prec": self.prec, "mode": self.engine.mode,
                 "attn_bucket": self.engine.attn_bucket, "cdf": self.engine.cdf}
 
@@ -60,7 +61,8 @@ class HybridV2:
 
         token_counts = [(i, len(r[2])) for i, r in enumerate(runs) if r[0] == LLM]
         n_tokens = sum(n for _, n in token_counts)
-        seg_len = (auto_seg_len(n_tokens, self.batch, hi=self.max_seg_len)
+        cap = min(self.max_seg_len, self.engine.max_seg_len or self.max_seg_len)
+        seg_len = (auto_seg_len(n_tokens, self.batch, hi=cap)
                    if self.seg_len == "auto" else int(self.seg_len))
         segs = self._segments(token_counts, seg_len)
         B = self.batch

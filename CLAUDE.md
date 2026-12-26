@@ -24,6 +24,9 @@ model, keeping BPC on *unseen* text close to the paper. See `tasks.md`.
   `attn_bucket` attention-length bucketing), `fused.py` (Triton logits → rANS lookup kernel,
   `cdf="triton"`), `rans.py` (interleaved rANS and `logits_to_cdf`), `container.py` (format v2, model
   registry, Scout). Fastest configuration today: `mode="graph", cdf="triton", attn_bucket=128`.
+  Use base checkpoints, not instruct (about 10% better BPC). Speed is set by KV-cache size more than by
+  parameter count. Current picks: Qwen2.5-0.5B (fastest) and Llama-3.2-1B (balanced), both at B=256;
+  Llama-3.1-8B for the best BPC. Pareto table: `python bench/pareto.py`.
 
 - `llm_compressor/core.py`: `OptimizedLLMCompressor`. Loads the model, quantizes logits ("grid snap"), and
   runs the serial token-by-token encode and decode with `constriction` RangeEncoder/Decoder.

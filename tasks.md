@@ -123,7 +123,50 @@ Merged because the forward pass dominates, so the Phase 1 items only pay off onc
 - [ ] rANS flush is 8 bytes per segment (about 5% on a 14.5 KB file). Try a 32-bit-state final flush.
 - [ ] Second GPU: shard waves across devices (GPU 1 has been busy all day).
 
-## Phase 3: Smaller model
+## Phase 3: Smaller model (started 2026-12-25)
+- [x] Downloaded base checkpoints: Llama-3.2-1B/3B, SmolLM2 135M/360M/1.7B, Qwen2.5-0.5B/1.5B,
+      Qwen3-0.6B/1.7B-Base, Gemma-3 270M/1B-pt (registry codes 17–27).
+- [x] **Bug found and fixed: graph mode was wrong for sliding-window models (Gemma-3).**
+      `StaticSlidingWindowLayer` keeps its position in a Python int, which the CUDA graph froze at
+      capture. Archives still round-tripped (both sides replay the same graph) but scored 2.3 BPC instead
+      of 1.25, and graph shared eager's fingerprint, so they would have failed to decode in eager mode.
+      Fix: sliding layers are swapped to plain `StaticLayer` (exact while seg_len <= window) in every
+      mode, and seg_len is capped at the window. New test `test_graph_matches_eager` (eager and graph
+      archives must be byte-identical; `V2_EQUIV_MODELS` selects the models).
+- [x] **Sweep** (`bench/sweep_phase3.sh`, tag `sweep-p3`; table: `python bench/pareto.py`). Graph +
+      triton + bucket128, all round-trip OK (SmolLM2-1.7B at B=128 OOMs: no GQA). Pareto frontier on
+      full arXiv (BPC / min(compress, decompress) KB/s):
+
+      | model            | B   | news  | arXiv | enwik8_1M | KB/s | VRAM  |
+      |------------------|-----|-------|-------|-----------|------|-------|
+      | Qwen2.5-0.5B     | 256 | 0.943 | 0.994 | 0.935     | 139  | 4 GB  |
+      | Llama-3.2-1B     | 256 | 0.819 | 0.930 | 0.808     | 81   | 11 GB |
+      | Llama-3.2-1B     | 64  | 0.819 | 0.912 | 0.774     | 29   | 6 GB  |
+      | Qwen2.5-1.5B     | 128 | 0.841 | 0.882 | 0.769     | 28   | 10 GB |
+      | Qwen3-1.7B-Base  | 64  | 0.870 | 0.859 | 0.781     | 13   | 17 GB |
+      | Llama-3.1-8B (seg≤1024) | 128 | 0.745 | 0.824 | 0.641 | 12 | 31 GB |
+      | Qwen3-4B-Base    | 64  | 0.823 | 0.811 | 0.722     | 8.4  | 26 GB |
+
+      Findings:
+      - **Base vs instruct, Llama-3.2-1B:** 0.930 vs 1.030 on arXiv (−10%) and 0.819 vs 0.900 on news,
+        at the same speed. Always prefer base checkpoints.
+      - **KV-cache size, not parameter count, sets the speed.** Qwen2.5-0.5B (2 KV heads) runs 3.6x
+        faster than Qwen3-0.6B-Base (8 KV heads × 128 dims, 33 GB VRAM at B=256) at similar BPC.
+      - Gemma-3 is capped at seg 512 (its sliding window), which hurts it on long files (arXiv 1.16 for
+        270M), though it is strong on news (0.82 for 1B).
+      - 8B at B=128 with seg≤1024: 1.8x faster than B=64 (12 vs 6.8 KB/s), at +3% BPC from the shorter
+        segments.
+      - Bigger B means shorter segments on a fixed file, so BPC rises (1B: 0.912 → 0.930). Large inputs
+        can have both.
+- [x] Large input, enwik8 first 10 MB (`--tag large-p3`), seg 2048, all round-trip OK:
+      - Qwen2.5-0.5B, B=1024: 0.919 BPC at 81 / 84 KB/s, *slower* than B=256 (139 KB/s on arXiv).
+        At this size the step is compute-bound (attention ∝ B·L, vocabulary kernel ∝ B·V), so B≈256 is
+        the sweet spot.
+      - Llama-3.2-1B, B=512: **0.772 BPC** at 45 / 46 KB/s.
+      - CPU: zstd-19 2.236, xz-9e 2.176, brotli-11 2.164 BPC, so hybrid-v2 is 2.8x smaller than brotli-11.
+- [ ] Next speed levers, now that the step is compute-bound at large B: profile the B=256 step (CDF
+      kernel ∝ V vs attention vs GEMMs); vocab-pruned LM head; fp8 weights/KV (Ada supports fp8).
+- [ ] KV-light architectures are the lever: try fp8 KV cache, or pick models with few KV heads.
 - [ ] Candidates, sweeping BPC on unseen text against tokens/s at batch B:
       - Llama-3.2-1B / 3B: same tokenizer as the paper, the cleanest ablation.
       - Qwen2.5/Qwen3 0.5B–1.7B.

@@ -44,6 +44,17 @@ MODEL_REGISTRY = {
     14: "mistralai/Mistral-7B-v0.3",
     15: "google/gemma-2-2b-it",
     16: "google/gemma-2-9b",
+    17: "meta-llama/Llama-3.2-1B",
+    18: "meta-llama/Llama-3.2-3B",
+    19: "HuggingFaceTB/SmolLM2-135M",
+    20: "HuggingFaceTB/SmolLM2-360M",
+    21: "HuggingFaceTB/SmolLM2-1.7B",
+    22: "Qwen/Qwen2.5-0.5B",
+    23: "Qwen/Qwen2.5-1.5B",
+    24: "Qwen/Qwen3-0.6B-Base",
+    25: "Qwen/Qwen3-1.7B-Base",
+    26: "google/gemma-3-270m",
+    27: "google/gemma-3-1b-pt",
 }
 MODEL_CODES = {v: k for k, v in MODEL_REGISTRY.items()}
 
