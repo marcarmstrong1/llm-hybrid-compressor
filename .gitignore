@@ -4,3 +4,5 @@ bench/results/
 __pycache__/
 *.egg-info/
 *.llm
+build/
+dist/

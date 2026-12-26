@@ -3,6 +3,7 @@
 [![arXiv](https://img.shields.io/badge/arXiv-2603.25526-b31b1b.svg)](https://arxiv.org/abs/2603.25526)
 [![IntelliSys 2026](https://img.shields.io/badge/IntelliSys-2026-blue.svg)](https://arxiv.org/abs/2603.25526)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 **Text the model has never seen, stored at 0.74–1.0 bits per byte: 2.4–3.5x smaller than brotli, xz
 or zstd.** A language model predicts every next token and an entropy coder (rANS) stores what actually
@@ -167,4 +168,4 @@ python bench/plot_frontier.py         # regenerate the chart above
 
 ## License
 
-MIT.
+MIT, see [LICENSE](LICENSE). The models hzip downloads have their own licenses (Llama 3.1/3.2 Community License; Qwen2.5-0.5B: Apache 2.0).
