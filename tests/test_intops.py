@@ -166,3 +166,85 @@ def test_kv_range_flag(dev):
     assert int(lm.kv_flag) == 1
     lm.kv_quant(ok)
     assert int(lm.kv_flag) == 1                    # sticky until the engine resets it
+
+
+@pytest.mark.skipif(not GPU, reason="set RUN_GPU=1")
+@pytest.mark.parametrize("D", [2048, 896, 4096])
+def test_rmsnorm_kernel_matches_reference(D):
+    from llm_compressor.portable import kernels as K
+    from llm_compressor.portable import model as M
+    torch.manual_seed(D)
+    g = (1 + 0.3 * torch.randn(D)).to(torch.bfloat16)
+    _, ex = torch.frexp(g.double().abs().max())
+    Fg = 14 - int(ex)
+    gq = M.to_fixed(g, Fg)
+    lm = _intlm_stub(eps60=M.mp_const(lambda mp: mp.mpf("1e-5"), 60))
+    h = (torch.randn(9, D, dtype=torch.float64) * 3 * (1 << M.F_H)).long()
+    h[0] *= 5000                                    # massive activation row
+    h[1] = 0
+    h[2, 3] = 1
+    ref = lm._rmsnorm(h, (gq, Fg))
+    got = K.rmsnorm(h.cuda(), (gq.cuda(), Fg), lm.eps60)
+    assert torch.equal(got.cpu(), ref)
+
+
+@pytest.mark.skipif(not GPU, reason="set RUN_GPU=1")
+def test_silu_mul_kernel_matches_reference():
+    from llm_compressor.portable import kernels as K
+    from llm_compressor.portable import model as M
+    torch.manual_seed(1)
+    inter = 2500
+    g = (torch.randn(7, inter, dtype=torch.float64) * 4 * (1 << M.F_H)).long()
+    u = (torch.randn(7, inter, dtype=torch.float64) * 4 * (1 << M.F_H)).long()
+    g[0, :10] = torch.tensor([0, 1, -1, 40 << M.F_H, -(40 << M.F_H), 32 << M.F_H, -(32 << M.F_H), 5, -5, 100 << M.F_H])
+    lm = _intlm_stub()
+    ref = lm._silu_mul(g, u)
+    got = K.silu_mul(torch.cat([g, u], 1).cuda(), inter, lm.l2e)
+    assert torch.equal(got.cpu(), ref)
+
+
+@pytest.mark.skipif(not GPU, reason="set RUN_GPU=1")
+@pytest.mark.parametrize("H,KVH,d,big", [(32, 8, 64, False), (14, 2, 64, False), (8, 2, 128, True)])
+def test_rope_quant_cache_kernel_matches_reference(H, KVH, d, big):
+    from llm_compressor.portable import kernels as K
+    from llm_compressor.portable import model as M
+    torch.manual_seed(H + d)
+    B, S, P = 5, 40, 17
+    ang = torch.rand(S, d // 2, dtype=torch.float64) * 6.3
+    cos, sin = (torch.cos(ang) * (1 << 30)).round().long(), (torch.sin(ang) * (1 << 30)).round().long()
+    lm = _intlm_stub(d=d, cos=cos, sin=sin, check=False, kv_flag=torch.zeros((), dtype=torch.int32))
+    qkv = (torch.randn(B, (H + 2 * KVH) * d, dtype=torch.float64) * 8 * (1 << M.F_H)).long()
+    qkv[0, :d] = 0                                  # a zero head
+    if big:                                         # a v head past the spec range sets the flag
+        qkv[1, (H + KVH) * d] = 2000 << M.F_H
+    pos = torch.tensor([P])
+    q = qkv[:, :H * d].view(B, 1, H, d)
+    k = qkv[:, H * d:(H + KVH) * d].view(B, 1, KVH, d)
+    v = qkv[:, (H + KVH) * d:].view(B, 1, KVH, d)
+    q, k = lm._rope(q, pos), lm._rope(k, pos)
+    kq, rk = lm.kv_quant(k.transpose(1, 2))
+    vq, rv = lm.kv_quant(v.transpose(1, 2))
+    qq, rq = I.quant_po2(q[:, 0])
+    mk = lambda last, dt: torch.full((B, KVH, S, last), 99, dtype=dt, device="cuda")  # noqa: E731
+    cache = {"kq": mk(d, torch.int16), "rk": mk(1, torch.int8), "vq": mk(d, torch.int16), "rv": mk(1, torch.int8)}
+    flag = torch.zeros((), dtype=torch.int32, device="cuda")
+    gq, grq = K.rope_quant_cache(qkv.cuda(), cos.cuda(), sin.cuda(), pos.cuda(), cache, H, KVH, d, flag)
+    assert torch.equal(gq.cpu(), qq) and torch.equal(grq.cpu(), rq)
+    for name, val in (("kq", kq), ("rk", rk), ("vq", vq), ("rv", rv)):
+        c = cache[name].cpu()
+        assert torch.equal(c[:, :, P:P + 1], val.to(c.dtype)), name
+        assert (c[:, :, :P] == 99).all() and (c[:, :, P + 1:] == 99).all(), name   # nothing else written
+    assert int(flag) == int(lm.kv_flag) == int(big)
+
+
+@pytest.mark.skipif(not GPU, reason="set RUN_GPU=1")
+def test_limb_linear_residual():
+    from llm_compressor.portable import kernels as K
+    from llm_compressor.portable import model as M
+    torch.manual_seed(3)
+    w = (torch.randn(100, 300) * 0.05).to(torch.bfloat16)
+    wq, m_c, ke = M.quant_rows(w, 16)
+    p = {"W": I.IntWeight(wq, 16).to("cuda"), "m": m_c.cuda(), "ke": ke.cuda(), "b": None}
+    x = (torch.randn(20, 300, dtype=torch.float64) * (1 << M.F_H)).long().cuda()
+    res = (torch.randn(20, 100, dtype=torch.float64) * (1 << 30)).long().cuda()
+    assert torch.equal(K.limb_linear(x, M.F_H, p, M.F_H, res=res), K.limb_linear(x, M.F_H, p, M.F_H) + res)

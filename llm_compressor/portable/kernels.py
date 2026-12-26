@@ -285,8 +285,8 @@ def quant_rows(x, Kp=None):
 # int8-limb GEMM with the requantization epilogue (equal to IntLM._linear)
 
 @triton.jit
-def _limb_gemm_kernel(XH, XL, WH, WL, R, MC, KE, BIAS, Y, M, N, K, fx_minus_fout,
-                      sx, sw, sy, TWO_W: tl.constexpr, HAS_BIAS: tl.constexpr,
+def _limb_gemm_kernel(XH, XL, WH, WL, R, MC, KE, BIAS, RES, Y, M, N, K, fx_minus_fout,
+                      sx, sw, sy, sres, TWO_W: tl.constexpr, HAS_BIAS: tl.constexpr, HAS_RES: tl.constexpr,
                       BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
     pm = tl.program_id(0)
     pn = tl.program_id(1)
@@ -326,11 +326,13 @@ def _limb_gemm_kernel(XH, XL, WH, WL, R, MC, KE, BIAS, Y, M, N, K, fx_minus_fout
     y = tl.where(sh >= 0, rs, prod << tl.maximum(-sh, 0))
     if HAS_BIAS:
         y += tl.load(BIAS + rn, mask=nmask, other=0)[None, :]
+    if HAS_RES:
+        y += tl.load(RES + rm[:, None] * sres + rn[None, :], mask=mmask[:, None] & nmask[None, :], other=0)
     tl.store(Y + rm[:, None] * sy + rn[None, :], y, mask=mmask[:, None] & nmask[None, :])
 
 
-def limb_linear(x, Fx, p, F_out):
-    """Fused ``IntLM._qlinear``: x (M, K) int64 at F = Fx -> (M, N) int64 at F_out."""
+def limb_linear(x, Fx, p, F_out, res=None):
+    """Fused ``IntLM._qlinear``: x (M, K) int64 at F = Fx -> (M, N) int64 at F_out (+ res, if given)."""
     from .model import F_H
     assert F_out == F_H, "the bias epilogue assumes F_out == F_H"
     W = p["W"]
@@ -344,9 +346,13 @@ def limb_linear(x, Fx, p, F_out):
     bias = p["b"] if p["b"] is not None else p["m"]
     BM, BN, BK = 64, 64, 64
     grid = (triton.cdiv(M, BM), triton.cdiv(N, BN))
-    _limb_gemm_kernel[grid](xh, xl, wh, wl, r, p["m"], p["ke"], bias, y, M, N, K, Fx - F_out,
-                            xh.stride(0), wh.stride(0), y.stride(0), TWO_W=len(limbs) > 1,
-                            HAS_BIAS=p["b"] is not None, BM=BM, BN=BN, BK=BK, num_warps=4)
+    if res is not None:
+        assert res.shape == (M, N) and res.dtype == torch.int64
+    rs = res if res is not None else y
+    _limb_gemm_kernel[grid](xh, xl, wh, wl, r, p["m"], p["ke"], bias, rs, y, M, N, K, Fx - F_out,
+                            xh.stride(0), wh.stride(0), y.stride(0), rs.stride(0), TWO_W=len(limbs) > 1,
+                            HAS_BIAS=p["b"] is not None, HAS_RES=res is not None, BM=BM, BN=BN, BK=BK,
+                            num_warps=4)
     return y
 
 
@@ -415,3 +421,165 @@ def freqs_cdf(logits, l2e, clamp, prec):
     _freqs_cdf_kernel[(B,)](logits, cdf, t1, t2, V, logits.stride(0), cdf.stride(0), l2e, clamp,
                             PREC=prec, BV=1024, num_warps=8)
     return cdf
+
+
+# ---------------------------------------------------------------------------------------------
+# fused elementwise kernels for the decode step (each equal to its IntLM / intops reference)
+
+@triton.jit
+def _po2_shift(m, QMAX: tl.constexpr):
+    """intops.quant_po2's shift for a non-negative max m (scalar int64)."""
+    TOP: tl.constexpr = 1 << 15  # 2^bitlen(Q16_MAX)
+    r = 0
+    for s in range(0, 48):
+        r += ((m >> s) >= TOP).to(tl.int32)
+    r = r.to(tl.int64)
+    for _ in range(2):
+        rs = tl.where(r > 0, (m + (tl.full((), 1, tl.int64) << tl.maximum(r - 1, 0))) >> r, m)
+        r = r + (rs > QMAX).to(tl.int64)
+    return r
+
+
+@triton.jit
+def _rshift_round(x, r):
+    """round(x / 2^r) for a scalar 0 <= r <= 62 (int64)."""
+    bias = tl.where(r > 0, tl.full((), 1, tl.int64) << tl.maximum(r - 1, 0), 0)
+    return (x + bias) >> r
+
+
+@triton.jit
+def _isqrt(n):
+    s = tl.sqrt(n.to(tl.float64)).to(tl.int64)
+    for _ in range(2):
+        s = s - (s * s > n).to(tl.int64)
+        s = s + ((s + 1) * (s + 1) <= n).to(tl.int64)
+    return s
+
+
+@triton.jit
+def _rmsnorm_kernel(X, G, Y, D, sx, sy, eps60, fshift, QMAX: tl.constexpr, BD: tl.constexpr):
+    row = tl.program_id(0)
+    mx = tl.zeros((BD,), tl.int64)
+    for d0 in range(0, D, BD):
+        d = d0 + tl.arange(0, BD)
+        mx = tl.maximum(mx, tl.abs(tl.load(X + row * sx + d, mask=d < D, other=0)))
+    r = _po2_shift(tl.max(mx, axis=0), QMAX)
+    ss = tl.zeros((BD,), tl.int64)
+    for d0 in range(0, D, BD):
+        d = d0 + tl.arange(0, BD)
+        hs = _rshift_round(tl.load(X + row * sx + d, mask=d < D, other=0), r)
+        ss += hs * hs
+    es = tl.minimum(20 + 2 * r, 62)                       # 60 - 2 (F_H - r), F_H = 20
+    eps = (tl.full((), eps60, tl.int64) + (tl.full((), 1, tl.int64) << (es - 1))) >> es
+    N = ((tl.sum(ss, axis=0) + D * eps) << 20) // D       # << 2 G_NORM; non-negative, so // floors
+    den = tl.maximum(_isqrt(N), 1)
+    for d0 in range(0, D, BD):
+        d = d0 + tl.arange(0, BD)
+        hs = _rshift_round(tl.load(X + row * sx + d, mask=d < D, other=0), r)
+        g = tl.load(G + d, mask=d < D, other=0)
+        a = (hs * g) << fshift
+        tl.store(Y + row * sy + d, _floordiv(2 * a + den, 2 * den), mask=d < D)
+
+
+def rmsnorm(x, gq_Fg, eps60):
+    """Equal to ``IntLM._rmsnorm`` (G_NORM = 10, F_H = 20)."""
+    from .model import F_H, G_NORM
+    gq, Fg = gq_Fg
+    fshift = G_NORM + F_H - Fg
+    assert fshift >= 0 and F_H == 20 and G_NORM == 10
+    M, D = x.shape
+    x = x.contiguous()
+    y = torch.empty_like(x)
+    _rmsnorm_kernel[(M,)](x, gq, y, D, x.stride(0), y.stride(0), eps60, fshift, QMAX=I.Q16_MAX, BD=1024,
+                          num_warps=8)
+    return y
+
+
+@triton.jit
+def _rope_quant_kernel(X, COS, SIN, POS, QQ, RQ, KQ, RK, VQ, RV, FLAG,
+                       H, KVH, sx, sc_pos, sq_b, sk_b, sk_h, sk_s, sr_b, sr_h,
+                       HALF: tl.constexpr, KV_MAX: tl.constexpr, QMAX: tl.constexpr):
+    b = tl.program_id(0)
+    j = tl.program_id(1)                     # head index in the fused qkv row: q heads, k heads, v heads
+    i = tl.arange(0, HALF)
+    base = X + b * sx + j * (2 * HALF)
+    x1 = tl.load(base + i)
+    x2 = tl.load(base + HALF + i)
+    pos = tl.load(POS)
+    c = tl.load(COS + pos * sc_pos + i)
+    s = tl.load(SIN + pos * sc_pos + i)
+    rot = j < H + KVH
+    y1 = tl.where(rot, (x1 * c - x2 * s + (1 << 29)) >> 30, x1)
+    y2 = tl.where(rot, (x2 * c + x1 * s + (1 << 29)) >> 30, x2)
+    r = _po2_shift(tl.maximum(tl.max(tl.abs(y1), axis=0), tl.max(tl.abs(y2), axis=0)), QMAX)
+    q1 = _rshift_round(y1, r)
+    q2 = _rshift_round(y2, r)
+    if j < H:
+        tl.store(QQ + b * sq_b + j * (2 * HALF) + i, q1)
+        tl.store(QQ + b * sq_b + j * (2 * HALF) + HALF + i, q2)
+        tl.store(RQ + b * H + j, r)
+    else:
+        tl.atomic_max(FLAG, (r > KV_MAX).to(tl.int32))
+        if j < H + KVH:
+            h = j - H
+            kb = KQ + b * sk_b + h * sk_h + pos * sk_s
+            tl.store(kb + i, q1.to(tl.int16))
+            tl.store(kb + HALF + i, q2.to(tl.int16))
+            tl.store(RK + b * sr_b + h * sr_h + pos, r.to(tl.int8))
+        else:
+            h = j - H - KVH
+            vb = VQ + b * sk_b + h * sk_h + pos * sk_s
+            tl.store(vb + i, q1.to(tl.int16))
+            tl.store(vb + HALF + i, q2.to(tl.int16))
+            tl.store(RV + b * sr_b + h * sr_h + pos, r.to(tl.int8))
+
+
+def rope_quant_cache(qkv, cos, sin, pos, cache, H, KVH, d, flag):
+    """Fused decode-step RoPE + quantization + cache write. qkv: (B, (H + 2 KVH) d) int64 at F_H.
+    Writes kq/rk/vq/rv at ``pos`` and returns (qq (B, H, d), rq (B, H, 1)), equal to the reference
+    (_rope, kv_quant, index_copy_, quant_po2 of q)."""
+    from .model import KV_SHIFT_MAX
+    B = qkv.shape[0]
+    qkv = qkv.contiguous()
+    kq, rk, vq, rv = cache["kq"], cache["rk"], cache["vq"], cache["rv"]
+    assert kq.is_contiguous() and rk.is_contiguous() and cos.is_contiguous()
+    qq = torch.empty((B, H, d), dtype=torch.int64, device=qkv.device)
+    rq = torch.empty((B, H, 1), dtype=torch.int64, device=qkv.device)
+    _rope_quant_kernel[(B, H + 2 * KVH)](
+        qkv, cos, sin, pos, qq, rq, kq, rk, vq, rv, flag, H, KVH, qkv.stride(0), cos.stride(0),
+        qq.stride(0), kq.stride(0), kq.stride(1), kq.stride(2), rk.stride(0), rk.stride(1),
+        HALF=d // 2, KV_MAX=KV_SHIFT_MAX, QMAX=I.Q16_MAX, num_warps=1)
+    return qq, rq
+
+
+@triton.jit
+def _silu_mul_kernel(GU, Y, T1, T2, N, I_, sgu, sy, l2e, BN: tl.constexpr):
+    row = tl.program_id(0)
+    n = tl.program_id(1) * BN + tl.arange(0, BN)
+    msk = n < I_
+    g = tl.load(GU + row * sgu + n, mask=msk, other=0)
+    u = tl.load(GU + row * sgu + I_ + n, mask=msk, other=0)
+    a = tl.minimum(tl.abs(g), 32 << 20)
+    t = -((a * tl.full((), l2e, tl.int64) + (1 << 29)) >> 30)
+    e = _exp2_neg(t, T1, T2)
+    one = tl.full((), 1 << 30, tl.int64)
+    den = one + e
+    num = tl.where(g >= 0, tl.full((), 1 << 60, tl.int64), e << 30)
+    sig = (2 * num + den) // (2 * den)                   # positive: // floors
+    sv = (g * sig + (1 << 29)) >> 30
+    out = (((sv + 128) >> 8) * ((u + 128) >> 8) + 8) >> 4   # F_H - 16 = 4
+    tl.store(Y + row * sy + n, out, mask=msk)
+
+
+def silu_mul(gu, inter, l2e):
+    """gu: (M, 2 I) int64 (gate then up). Equal to ``IntLM._silu_mul(g, u)``."""
+    from .model import F_H
+    assert F_H == 20
+    M = gu.shape[0]
+    gu = gu.contiguous()
+    y = torch.empty((M, inter), dtype=torch.int64, device=gu.device)
+    t1, t2 = I.exp_tables_on(gu.device)
+    BN = 1024
+    _silu_mul_kernel[(M, triton.cdiv(inter, BN))](gu, y, t1, t2, M, inter, gu.stride(0), y.stride(0), l2e,
+                                                 BN=BN, num_warps=4)
+    return y

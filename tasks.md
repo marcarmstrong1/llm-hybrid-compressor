@@ -294,8 +294,13 @@ Scope follows the 2026-12-25 decision (same-machine first). Cross-hardware deter
       Same bits as `attend`; 0.93 ms per layer at L=1016 vs 3.86. Spec limit KV_SHIFT_MAX = 15 (|K/V| <=
       1024) is flagged on every device and raises `KVRangeError` at the end of the wave.
       Llama-1B B=256: 7377 / 6166 / 5350 tok/s at t = 8 / 512 / 1016 (35 / 42 / 48 ms per step).
-- [ ] Fuse the elementwise int64 ops (rmsnorm, rope, kv_quant, q quant, silu, residuals): about 25 of the
-      35 ms GPU time per step at short context, spread over ~8000 small kernels. GEMMs are 7 ms.
+- [x] Fused decode layer (`IntLM.layer_fused`, CUDA, check off): merged q/k/v and gate/up GEMMs (parts are
+      views), `rmsnorm`, `rope_quant_cache` (RoPE + q/k/v quant + cache write + range flag), `silu_mul`,
+      residual in the GEMM epilogue. Each kernel bit-exact vs its reference (tests); fused graph engine ==
+      reference path for 4 x 200 news steps on Qwen2.5-0.5B and Llama-3.2-1B.
+      B=256, tok/s at t = 8 / 512 / 1016: Llama-1B 21196 / 12057 / 9794; Qwen-0.5B 34011 / 23958 / 19010.
+      Llama-1B step GPU time 11 ms: GEMMs 7.0, freqs_cdf 1.6, attention 1.1, the rest 1.1.
+- [ ] GEMM tuning (tile sizes / split-K for M = 256; the LM head is the largest) and a faster freqs_cdf.
 - [ ] Codec: route a `KVRangeError` block to the fallback codec.
 - [ ] Container v4 portable flag; cross-device and cross-stack validation.
 

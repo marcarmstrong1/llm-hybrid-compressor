@@ -62,6 +62,24 @@ def attend(qq, rq, kq, rk, vq, rv, mask, cl, lim_base):
 # ---------------------------------------------------------------------------------------------
 # exact conversion from the checkpoint's floats
 
+def _merge(ly, names, wbits):
+    """Concatenate linears along the output axis (each output column is independent, so the merged
+    GEMM equals the separate ones) and turn the parts into views of the merged weight."""
+    parts = [ly[n] for n in names]
+    W = I.IntWeight(torch.cat([p["W"].w for p in parts]), wbits)
+    bs = [p["b"] for p in parts]
+    merged = {"W": W, "m": torch.cat([p["m"] for p in parts]), "ke": torch.cat([p["ke"] for p in parts]),
+              "b": torch.cat(bs) if bs[0] is not None else None}
+    o = 0
+    for n, p in zip(names, parts):
+        k = p["W"].shape[0]
+        v = I.IntWeight.__new__(I.IntWeight)
+        v.bits, v.shape, v.w, v._limbs, v._f64 = wbits, p["W"].shape, W.w[o:o + k], None, None
+        p["W"] = v
+        o += k
+    return merged
+
+
 def _mant_exp(t):
     """Exact decomposition of a float tensor: value = m * 2^e with int64 m (|m| <= 2^53)."""
     m, e = torch.frexp(t.detach().cpu().double())
@@ -188,6 +206,9 @@ class IntLM:
                 "gate": lin(p + "mlp.gate_proj"), "up": lin(p + "mlp.up_proj"), "down": lin(p + "mlp.down_proj"),
             })
         self.final_norm = norm("model.norm")
+        for ly in self.layers:  # merged weights for the fused decode path; the parts become views
+            ly["qkv"] = _merge(ly, ("q", "k", "v"), wbits)
+            ly["gu"] = _merge(ly, ("gate", "up"), wbits)
         del sd
         cos, sin = rope_tables(cfg, self.d, max_pos)
         self.cos, self.sin = cos.to(dev), sin.to(dev)
@@ -285,6 +306,21 @@ class IntLM:
                         self.cl, self.attn_lim_base)
         return o.view(B, 1, H * d)
 
+    def layer_fused(self, h, ly, B, pos, cache):
+        """CUDA decode step (T == 1) with the fused Triton kernels; equal to ``layer`` (tested)."""
+        from . import kernels as K
+        H, KVH, d = self.H, self.KVH, self.d
+        a = K.rmsnorm(h, ly["in_norm"], self.eps60)
+        qkv = K.limb_linear(a, F_H, ly["qkv"], F_H)
+        qq, rq = K.rope_quant_cache(qkv, self.cos, self.sin, pos, cache, H, KVH, d, self.kv_flag)
+        rep = H // KVH
+        o = K.attn_decode(qq.view(B, KVH, rep, d), rq.view(B, KVH, rep, 1), cache["kq"], cache["rk"],
+                          cache["vq"], cache["rv"], pos[-1:] + 1, self.cl, self.attn_lim_base)
+        h = K.limb_linear(o.view(B, H * d), F_H, ly["o"], F_H, res=h)
+        a = K.rmsnorm(h, ly["post_norm"], self.eps60)
+        gu = K.limb_linear(a, F_H, ly["gu"], F_H)
+        return K.limb_linear(K.silu_mul(gu, gu.shape[1] // 2, self.l2e), F_H, ly["down"], F_H, res=h)
+
     def layer(self, h, ly, B, T, pos, cache=None, t0=None):
         """One decoder layer. h: (B*T, D) at F_H; pos: (T,) device positions.
 
@@ -292,6 +328,8 @@ class IntLM:
         a full causal sequence. With a cache and T == 1 on CUDA the step is graph-capturable: the
         attention length comes from ``pos`` on the device. Otherwise ``t0`` (python int) gives the
         first position."""
+        if cache is not None and T == 1 and h.device.type == "cuda" and self.use_kernels and not self.check:
+            return self.layer_fused(h, ly, B, pos, cache)
         H, KVH, d = self.H, self.KVH, self.d
         a = self._rmsnorm(h, ly["in_norm"])
         q = self._qlinear(a, F_H, ly["q"]).view(B, T, H, d)
@@ -322,6 +360,10 @@ class IntLM:
         return h + self._qlinear(self._silu_mul(g, u), F_H, ly["down"])
 
     def head_logits(self, h, B, T):
+        if h.is_cuda and self.use_kernels and not self.check:
+            from .kernels import rmsnorm
+            a = rmsnorm(h, self.final_norm, self.eps60)
+            return self._qlinear(a, F_H, self.head).view(B, T, -1)
         a = self._rmsnorm(h, self.final_norm)
         return self._qlinear(a, F_H, self.head).view(B, T, -1)
 
