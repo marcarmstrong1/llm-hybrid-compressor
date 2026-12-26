@@ -22,8 +22,9 @@ model, keeping BPC on *unseen* text close to the paper. See `tasks.md`.
 - `llm_compressor/v2/`: **the new codec**. `codec.py` (`HybridV2`, bytes to bytes), `engine.py`
   (`LockstepLM`, the batched lockstep model runner with eager/graph/inductor modes and optional
   `attn_bucket` attention-length bucketing), `fused.py` (Triton logits → rANS lookup kernel,
-  `cdf="triton"`), `rans.py` (interleaved rANS and `logits_to_cdf`), `container.py` (format v2, model
-  registry, Scout). Fastest configuration today: `mode="graph", cdf="triton", attn_bucket=128`.
+  `cdf="triton"`), `rans.py` (interleaved rANS and `logits_to_cdf`), `container.py` (format v3, model
+  registry, Scout). Decode any archive with `codec.decompress(blob)`, which configures itself from
+  the header. Fastest configuration today: `mode="graph", cdf="triton", attn_bucket=128`.
   Use base checkpoints, not instruct (about 10% better BPC). Speed is set by KV-cache size more than by
   parameter count. Current picks: Qwen2.5-0.5B (fastest) and Llama-3.2-1B (balanced), both at B=256;
   Llama-3.1-8B for the best BPC. Pareto table: `python bench/pareto.py`.
@@ -63,7 +64,11 @@ model, keeping BPC on *unseen* text close to the paper. See `tasks.md`.
    processes. Hub kernels are disabled (`USE_HUB_KERNELS=NO`). Triton kernels pin their compile
    options (e.g. `enable_fp_fusion=False`) and put the Triton version in the fingerprint. Verify any
    engine change with `bench/xproc_check.py` (compress and decompress in separate processes) and add
-   the variant to `V2_VARIANTS` in `tests/test_roundtrip.py`.
+   the variant to `V2_VARIANTS` in `tests/test_roundtrip.py`. Kernel-selecting global flags are pinned
+   by `engine.pinned_numerics()`: add any new one there and to `bench/determinism.py`.
+6. **Divergence is detected, never silent.** Decoding checks the rANS end state per lane and a CRC
+   per run (`IntegrityError`); v3 headers carry a stack hash (`StackMismatchError`). Keep both
+   checks on every decode path.
 5. **Report BPC on unseen text** (`news_2025.txt` plus any newer corpora) alongside alice29. Memorized
    text flatters large models.
 

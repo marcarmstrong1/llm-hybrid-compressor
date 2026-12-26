@@ -45,6 +45,14 @@ def claim_idle_gpu(prefer=None, samples=5, interval_s=2.0):
     if _CLAIMED is not None:
         # Already claimed by this process (whose own CUDA context now makes that GPU look busy).
         return _CLAIMED
+    inherited = os.environ.get("HZ_GPU_CLAIMED")
+    if inherited is not None:
+        # A parent process claimed this GPU and we are its child (only a successful claim sets this).
+        idx = int(inherited)
+        g = next(g for g in gpu_status() if g["index"] == idx)
+        os.environ["CUDA_VISIBLE_DEVICES"] = str(idx)
+        _CLAIMED = g
+        return g
     import time
     status = None
     for i in range(samples):
@@ -71,6 +79,7 @@ def claim_idle_gpu(prefer=None, samples=5, interval_s=2.0):
         sys.exit("No idle GPU; leaving the machine alone.")
     g = idle[0]
     os.environ["CUDA_VISIBLE_DEVICES"] = str(g["index"])
+    os.environ["HZ_GPU_CLAIMED"] = str(g["index"])  # inherited by our child processes
     _CLAIMED = g
     print(f"[gpu] using GPU {g['index']} ({g['name']})", file=sys.stderr)
     return g

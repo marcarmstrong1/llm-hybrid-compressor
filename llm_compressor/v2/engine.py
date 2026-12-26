@@ -17,7 +17,61 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, StaticCache  # noq
 from transformers.cache_utils import StaticLayer, StaticSlidingWindowLayer  # noqa: E402
 
 from . import rans  # noqa: E402
-from .container import crc32  # noqa: E402
+from .container import IntegrityError, crc32  # noqa: E402
+
+
+def stack_description(device="cuda"):
+    """The software and hardware the logits depend on. Archives store its CRC; a mismatch on decode
+    means the bytes may not decode (same-machine determinism is the only guarantee)."""
+    import transformers
+    try:
+        import triton
+        tv = triton.__version__
+    except ImportError:
+        tv = "none"
+    dev = torch.device(device)
+    name = torch.cuda.get_device_name(dev)
+    cc = "%d.%d" % torch.cuda.get_device_capability(dev)
+    return (f"torch={torch.__version__}|cuda={torch.version.cuda}|cudnn={torch.backends.cudnn.version()}"
+            f"|transformers={transformers.__version__}|triton={tv}|gpu={name}|cc={cc}")
+
+
+# Process-global switches that select different kernels, and hence different logits. A host application
+# may set them however it likes; the engine pins them to PyTorch's defaults while it runs (measured:
+# flipping allow_bf16_reduced_precision_reduction changes the archive).
+_PINNED_FLAGS = (
+    (torch.backends.cuda.matmul, "allow_bf16_reduced_precision_reduction", True),
+    (torch.backends.cuda.matmul, "allow_fp16_reduced_precision_reduction", True),
+    (torch.backends.cuda.matmul, "allow_tf32", False),
+    (torch.backends.cudnn, "allow_tf32", True),
+)
+_PINNED_SDP = (("flash_sdp_enabled", "enable_flash_sdp"), ("mem_efficient_sdp_enabled", "enable_mem_efficient_sdp"),
+               ("math_sdp_enabled", "enable_math_sdp"), ("cudnn_sdp_enabled", "enable_cudnn_sdp"))
+
+
+class pinned_numerics:
+    """Context manager: pin kernel-selecting global flags (and deterministic-algorithms mode off)."""
+
+    def __enter__(self):
+        self.saved = [(obj, name, getattr(obj, name)) for obj, name, _ in _PINNED_FLAGS]
+        for obj, name, val in _PINNED_FLAGS:
+            setattr(obj, name, val)
+        cb = torch.backends.cuda
+        self.saved_sdp = [(setter, getattr(cb, getter)()) for getter, setter in _PINNED_SDP]
+        for _, setter in _PINNED_SDP:
+            getattr(cb, setter)(True)
+        self.saved_det = (torch.are_deterministic_algorithms_enabled(),
+                          torch.is_deterministic_algorithms_warn_only_enabled())
+        torch.use_deterministic_algorithms(False)
+        return self
+
+    def __exit__(self, *exc):
+        for obj, name, val in self.saved:
+            setattr(obj, name, val)
+        for setter, val in self.saved_sdp:
+            getattr(torch.backends.cuda, setter)(val)
+        torch.use_deterministic_algorithms(self.saved_det[0], warn_only=self.saved_det[1])
+        return False
 
 
 class BucketedStaticLayer(StaticLayer):
@@ -68,7 +122,10 @@ class LockstepLM:
             import triton
             # Fused kernel: different (but self-consistent) frequency tables, tied to the compiler.
             family += f"-tcdf-triton{triton.__version__}"
+        self.family = family
         self.fingerprint = crc32(f"{model_id}|{revision}|{dtype}|{prec}|{family}".encode())
+        self.stack = stack_description(device)
+        self.stack_hash = crc32(self.stack.encode())
         self.cache = None
         self.cache_len = None
         self._graphs = {}
@@ -199,8 +256,16 @@ class LockstepLM:
         return self._step_fn(inp, self._positions[t:t + 1], tgt, slot)
 
     # ------------------------------------------------------------ waves
-    @torch.inference_mode()
     def encode_wave(self, segs, seg_len):
+        with pinned_numerics():
+            return self._encode_wave(segs, seg_len)
+
+    def decode_wave(self, words, lengths, seg_len):
+        with pinned_numerics():
+            return self._decode_wave(words, lengths, seg_len)
+
+    @torch.inference_mode()
+    def _encode_wave(self, segs, seg_len):
         """segs: up to `batch` token lists, each of length 1..seg_len. Returns (uint32 words, info bits)."""
         B, n = self.batch, len(segs)
         assert 0 < n <= B and all(0 < len(s) <= seg_len for s in segs)
@@ -237,7 +302,7 @@ class LockstepLM:
         return rans.encode(S, F, lengths, self.prec), info_bits
 
     @torch.inference_mode()
-    def decode_wave(self, words, lengths, seg_len):
+    def _decode_wave(self, words, lengths, seg_len):
         B, n = self.batch, len(lengths)
         T = max(lengths)
         self._ensure_cache(seg_len)
@@ -262,5 +327,8 @@ class LockstepLM:
             inp = torch.where(active[t], sym, start).unsqueeze(1)
         if bad.item():
             raise RuntimeError("fused CDF total != 2^prec (non-reproducible frequency table)")
+        bad_lanes = [j for j in dec.finish() if j < n]
+        if bad_lanes:
+            raise IntegrityError(bad_lanes)
         out = out.cpu().numpy()
         return [out[:L, j].tolist() for j, L in enumerate(lengths)]

@@ -178,14 +178,39 @@ Merged because the forward pass dominates, so the Phase 1 items only pay off onc
 - [ ] Weight quantization (int8/fp8 on Ada) for speed. This must stay deterministic in lockstep mode.
 - [ ] Optional: a short domain fine-tune of a small model (news/logs) to recover BPC.
 
-## Phase 4: Determinism and portability (research, decide scope)
-- [ ] Characterize mismatches: how often do prefill and step logits, or GPU A and GPU B, produce
-      *different* rounded values at 3/2/1 decimals?
-- [ ] Options: (a) a same-stack guarantee only, recorded in the header; (b) integer or fixed-point
-      inference (int8 weights, integer accumulation) for true cross-hardware determinism; (c) encoder-side
-      verification by re-running decode on the target stack; (d) coarser logit grids plus a measured
-      error rate.
-- [ ] Per-segment CRC so a determinism failure is detected and localized, not silent garbage.
+## Phase 4: Determinism and integrity, same-machine scope ✅ (2026-12-25)
+Scope follows the 2026-12-25 decision (same-machine first). Cross-hardware determinism is deferred
+(see the bottom of this section).
+- [x] **Free integrity check:** a correct rANS decode ends every lane in the initial state RANS_L with
+      the word stream consumed exactly (`TorchDecoder.finish`). A divergence raises `IntegrityError`
+      naming the wave, run, byte offset and token range, at zero archive bytes. The per-run CRC32
+      stays as a second line.
+- [x] **Container v3** (v2 is still read): stack hash (crc of torch/CUDA/cuDNN/transformers/triton
+      versions, GPU name and compute capability), mode family, cdf, attn_bucket and a flags byte (about
+      +8 bytes). A stack mismatch raises `StackMismatchError` with this machine's stack;
+      `allow_stack_mismatch=True` tries anyway, and divergence is still detected.
+- [x] **Self-configuring decode:** `llm_compressor.v2.codec.decompress(blob)` builds the codec from the
+      header (graph mode for the eager family) and caches it.
+- [x] **`verify=True`** (`--verify`): every wave is decoded at encode time; runs that do not reproduce
+      go to zstd. It costs 2x compress time (1B B=256 arXiv: 83 → 42 KB/s) and the same archive size.
+- [x] **Pinned numerics:** `pinned_numerics()` pins the kernel-selecting globals (matmul
+      bf16/fp16 reduced-precision reduction, TF32, the SDPA backend enables, deterministic-algorithms
+      mode) to PyTorch defaults during each wave, then restores them. Found by the study below:
+      a host app setting `allow_bf16_reduced_precision_reduction=False` changed the archive.
+- [x] **Determinism study** (`bench/determinism.py`, `bench/results/determinism_*.json`), on
+      Llama-3.2-1B B=64 and Qwen2.5-0.5B B=256, fast config, 200 KB arXiv. Byte-identical archives
+      under: same-process repeat, fragmented allocator (~15 GB live junk), concurrent GEMM load on the
+      same GPU (compress and decode), the host flipping bf16 reduction / TF32 / flash SDPA /
+      deterministic algorithms, and a fresh process.
+- [x] Tests: `tests/test_integrity.py` (self-describing header, corrupted payload, simulated logit
+      divergence detected and localized by the end state, stack mismatch refused then allowed, verify
+      fallback, verify produces identical bytes).
+- [ ] GPU 0 vs GPU 1 (same model of card): blocked while GPU 1 is in use. Expected identical (same
+      SASS, same cuBLAS heuristics), but unmeasured.
+- [ ] Deferred (cross-hardware): (b) integer or fixed-point inference; (c) re-decode on the target
+      stack before deleting the original (`verify=True` covers the same-stack case); (d) coarse
+      logit grids with a measured error rate. Characterize prefill-vs-step and GPU-A-vs-B mismatch
+      rates first if this is picked up.
 
 ## Phase 5: Productize
 - [ ] Clean up the CLI (`llm-zip`) and fix the README (it references nonexistent scripts and contains a

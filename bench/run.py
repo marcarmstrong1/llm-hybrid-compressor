@@ -74,6 +74,7 @@ def main():
                     help="v2 execution mode")
     ap.add_argument("--attn-bucket", type=int, default=None, help="v2: attention length bucket (0=off)")
     ap.add_argument("--cdf", default=None, choices=["torch", "triton"], help="v2: CDF implementation")
+    ap.add_argument("--verify", action="store_true", help="v2: decode each wave at encode time")
     args = ap.parse_args()
 
     from adapters import ALL_CODECS  # noqa: E402
@@ -104,6 +105,8 @@ def main():
                 kw["attn_bucket"] = args.attn_bucket
             if args.cdf:
                 kw["cdf"] = args.cdf
+            if args.verify:
+                kw["verify"] = True
         codec = cls(**kw)
         load_s = time.perf_counter() - t0
         if cls.uses_gpu:  # warm-up (torch.compile etc.), timed separately

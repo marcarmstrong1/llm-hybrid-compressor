@@ -1,11 +1,15 @@
-"""Container format v2 and the content-aware router (the "Scout").
+"""Container format (version 3; version 2 is still read) and the content-aware router (the "Scout").
 
 Layout (all integers are LEB128 varints unless noted):
 
-    magic  b"HZ" + version byte (2)
+    magic  b"HZ" + version byte (3)
     model  registry code; 0 means custom, followed by len + utf-8 model id
-    fingerprint  4 bytes LE: crc32 of model id, revision, dtype, prec. Checked on decode.
+    fingerprint  4 bytes LE: crc32 of model id, revision, dtype, prec, engine family. Checked on decode.
+    v3: stack hash (4 bytes LE: crc32 of torch/CUDA/cuDNN/transformers/triton versions, GPU name and
+        compute capability), mode family (1 byte: 0 eager/graph, 1 inductor), cdf (1 byte: 0 torch,
+        1 triton), attn_bucket
     prec (1 byte), batch, seg_len
+    v3: flags (1 byte; bit 0 = verified by decoding at encode time)
     n_runs, then per run: kind byte, n_bytes (original length), then
         RAW:  the bytes
         ZSTD: clen, data
@@ -21,8 +25,22 @@ import zlib
 
 import zstd
 
+class IntegrityError(ValueError):
+    """The decoder's probability tables diverged from the encoder's (detected by the rANS end state)."""
+
+    def __init__(self, lanes, where=None):
+        self.lanes = lanes
+        self.where = where
+        msg = "decoder diverged from encoder"
+        if lanes:
+            msg += f" in wave lanes {lanes[:8]}{'...' if len(lanes) > 8 else ''}"
+        if where:
+            msg += f"; first affected: {where}"
+        super().__init__(msg + ". The decoding machine or software stack differs from the encoder's.")
+
+
 MAGIC = b"HZ"
-VERSION = 2
+VERSION = 3
 RAW, ZSTD, LLM = 0, 1, 2
 
 # Short codes for common models keep the header small (it matters for files of a few KB).

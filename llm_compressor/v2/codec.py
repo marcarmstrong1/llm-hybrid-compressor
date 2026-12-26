@@ -1,11 +1,23 @@
-"""Hybrid-LLM v2 codec: bytes -> bytes, lossless, same-machine deterministic."""
+"""Hybrid-LLM v2 codec: bytes -> bytes, lossless, same-machine deterministic.
+
+Use `HybridV2(...).compress(data)` to encode, and `decompress(blob)` (module level) to decode: it reads
+the model and engine settings from the archive header and builds a matching codec.
+"""
 import math
 import struct
 
 import numpy as np
 
 from . import container as C
-from .container import LLM, RAW, ZSTD, Reader, put_varint
+from .container import LLM, RAW, ZSTD, IntegrityError, Reader, put_varint
+
+CDF_CODES = {"torch": 0, "triton": 1}
+FAMILY_CODES = {"eager": 0, "inductor": 1}  # "graph" replays eager's kernels: same family
+FLAG_VERIFIED = 1
+
+
+class StackMismatchError(ValueError):
+    """The archive was made on a different software/hardware stack (see engine.stack_description)."""
 
 
 def auto_seg_len(n_tokens, batch, lo=256, hi=2048, multiple=64):
@@ -14,10 +26,52 @@ def auto_seg_len(n_tokens, batch, lo=256, hi=2048, multiple=64):
     return int(min(hi, max(lo, multiple * math.ceil(want / multiple))))
 
 
+def read_header(blob: bytes):
+    """Parse the archive header. Returns (dict of settings, Reader positioned at the runs)."""
+    rd = Reader(blob)
+    if rd.take(2) != C.MAGIC:
+        raise ValueError("not a Hybrid-LLM v2 archive")
+    ver = rd.u8()
+    if ver not in (2, 3):
+        raise ValueError(f"unsupported archive version {ver}")
+    h = {"version": ver}
+    code = rd.varint()
+    h["model"] = C.MODEL_REGISTRY[code] if code else rd.take(rd.varint()).decode()
+    h["fingerprint"] = rd.u32()
+    if ver >= 3:
+        h["stack_hash"] = rd.u32()
+        h["family"] = {v: k for k, v in FAMILY_CODES.items()}[rd.u8()]
+        h["cdf"] = {v: k for k, v in CDF_CODES.items()}[rd.u8()]
+        h["attn_bucket"] = rd.varint()
+    h["prec"], h["batch"], h["seg_len"] = rd.u8(), rd.varint(), rd.varint()
+    h["flags"] = rd.u8() if ver >= 3 else 0
+    return h, rd
+
+
+_CODECS = {}
+
+
+def decompress(blob: bytes, device="cuda", allow_stack_mismatch=False, **kw) -> bytes:
+    """Decode an archive with a codec configured from its header (cached per configuration)."""
+    h, _ = read_header(blob)
+    if h["version"] < 3:
+        raise ValueError("version-2 archives do not record engine settings: decode them with "
+                         "HybridV2(...).decompress() configured like the encoder")
+    mode = "graph" if h["family"] == "eager" else h["family"]
+    key = (h["model"], h["batch"], h["prec"], mode, h["cdf"], h["attn_bucket"], device)
+    if key not in _CODECS:
+        _CODECS.clear()  # one model resident at a time
+        _CODECS[key] = HybridV2(model_id=h["model"], batch=h["batch"], prec=h["prec"], mode=mode,
+                                cdf=h["cdf"], attn_bucket=h["attn_bucket"], device=device, **kw)
+    return _CODECS[key].decompress(blob, allow_stack_mismatch=allow_stack_mismatch)
+
+
 class HybridV2:
     def __init__(self, model_id="meta-llama/Llama-3.1-8B-Instruct", batch=64, seg_len="auto",
                  max_seg_len=2048, prec=28, device="cuda", dtype=None, mode="eager", attn_bucket=0, cdf="torch",
-                 scout_block=2048, scout_lo=1.05, scout_hi=3.0):
+                 scout_block=2048, scout_lo=1.05, scout_hi=3.0, verify=False):
+        """verify: decode every wave right after encoding it (about 2x compress time) and send any run
+        that does not reproduce to zstd. Guards against a non-deterministic engine on this machine."""
         import torch
 
         from .engine import LockstepLM
@@ -28,6 +82,7 @@ class HybridV2:
         self.seg_len = seg_len
         self.max_seg_len = max_seg_len
         self.prec = prec
+        self.verify = verify
         self.scout_args = dict(block=scout_block, lo=scout_lo, hi=scout_hi)
         self.last_stats = {}
 
@@ -44,7 +99,32 @@ class HybridV2:
         return {"model": self.model_id, "batch": self.batch, "seg_len": self.seg_len,
                 "max_seg_len": self.max_seg_len,
                 "prec": self.prec, "mode": self.engine.mode,
-                "attn_bucket": self.engine.attn_bucket, "cdf": self.engine.cdf}
+                "attn_bucket": self.engine.attn_bucket, "cdf": self.engine.cdf, "verify": self.verify}
+
+    def _encode_llm(self, runs):
+        """Encode all LLM runs. Returns (seg_len, waves, info_bits, failed run indices)."""
+        eng = self.engine
+        token_counts = [(i, len(r[2])) for i, r in enumerate(runs) if r[0] == LLM]
+        n_tokens = sum(n for _, n in token_counts)
+        cap = min(self.max_seg_len, eng.max_seg_len or self.max_seg_len)
+        seg_len = (auto_seg_len(n_tokens, self.batch, hi=cap)
+                   if self.seg_len == "auto" else int(self.seg_len))
+        segs = self._segments(token_counts, seg_len)
+        B = self.batch
+        waves, info_bits, failed = [], 0.0, set()
+        for w in range(0, len(segs), B):
+            layout = segs[w:w + B]
+            toks = [runs[r][2][i:i + n] for r, i, n in layout]
+            words, bits = eng.encode_wave(toks, seg_len)
+            if self.verify:
+                try:
+                    back = eng.decode_wave(words, [len(t) for t in toks], seg_len)
+                    failed |= {r for (r, _, _), a, b in zip(layout, toks, back) if a != b}
+                except IntegrityError:
+                    failed |= {r for r, _, _ in layout}
+            waves.append(words)
+            info_bits += bits
+        return seg_len, waves, info_bits, failed
 
     # ------------------------------------------------------------ compress
     def compress(self, data: bytes) -> bytes:
@@ -59,19 +139,16 @@ class HybridV2:
             k, payload = C.pack_zstd_run(b)
             runs.append((k, b, payload))
 
-        token_counts = [(i, len(r[2])) for i, r in enumerate(runs) if r[0] == LLM]
-        n_tokens = sum(n for _, n in token_counts)
-        cap = min(self.max_seg_len, self.engine.max_seg_len or self.max_seg_len)
-        seg_len = (auto_seg_len(n_tokens, self.batch, hi=cap)
-                   if self.seg_len == "auto" else int(self.seg_len))
-        segs = self._segments(token_counts, seg_len)
-        B = self.batch
-        waves, info_bits = [], 0.0
-        for w in range(0, len(segs), B):
-            toks = [runs[r][2][i:i + n] for r, i, n in segs[w:w + B]]
-            words, bits = eng.encode_wave(toks, seg_len)
-            waves.append(words)
-            info_bits += bits
+        n_fallback = 0
+        while True:
+            seg_len, waves, info_bits, failed = self._encode_llm(runs)
+            if not failed:
+                break
+            # Verification failed: those runs go to zstd and the layout is re-encoded.
+            n_fallback += len(failed)
+            for i in failed:
+                k, payload = C.pack_zstd_run(runs[i][1])
+                runs[i] = (k, runs[i][1], payload)
 
         out = bytearray(C.MAGIC)
         out.append(C.VERSION)
@@ -81,10 +158,14 @@ class HybridV2:
             mid = self.model_id.encode()
             put_varint(out, len(mid))
             out += mid
-        out += struct.pack("<I", eng.fingerprint)
+        out += struct.pack("<II", eng.fingerprint, eng.stack_hash)
+        out.append(FAMILY_CODES["eager" if eng.mode == "graph" else eng.mode])
+        out.append(CDF_CODES[eng.cdf])
+        put_varint(out, eng.attn_bucket)
         out.append(self.prec)
-        put_varint(out, B)
+        put_varint(out, self.batch)
         put_varint(out, seg_len)
+        out.append(FLAG_VERIFIED if self.verify else 0)
         put_varint(out, len(runs))
         for kind, b, payload in runs:
             out.append(kind)
@@ -102,45 +183,56 @@ class HybridV2:
             put_varint(out, len(words))
             out += words.astype("<u4").tobytes()
 
+        n_tokens = sum(len(r[2]) for r in runs if r[0] == LLM)
         self.last_stats = {
             "runs": {k: sum(1 for r in runs if r[0] == v) for k, v in
                      (("llm", LLM), ("zstd", ZSTD), ("raw", RAW))},
             "llm_bytes": sum(len(r[1]) for r in runs if r[0] == LLM),
-            "tokens": n_tokens, "seg_len": seg_len, "segments": len(segs), "waves": len(waves),
+            "tokens": n_tokens, "seg_len": seg_len,
+            "segments": len(self._segments([(0, len(r[2])) for r in runs if r[0] == LLM], seg_len)),
+            "waves": len(waves),
             "llm_payload_bytes": 4 * sum(len(w) for w in waves),
             "info_bytes": round(info_bits / 8, 1),
+            "verify_fallback_runs": n_fallback,
         }
         return bytes(out)
 
     # ------------------------------------------------------------ decompress
-    def decompress(self, blob: bytes) -> bytes:
+    def decompress(self, blob: bytes, allow_stack_mismatch=False) -> bytes:
         eng = self.engine
-        rd = Reader(blob)
-        if rd.take(2) != C.MAGIC:
-            raise ValueError("not a Hybrid-LLM v2 archive")
-        ver = rd.u8()
-        if ver != C.VERSION:
-            raise ValueError(f"unsupported archive version {ver}")
-        code = rd.varint()
-        model_id = C.MODEL_REGISTRY[code] if code else rd.take(rd.varint()).decode()
-        if model_id != self.model_id:
-            raise ValueError(f"archive needs model {model_id}, codec has {self.model_id}")
-        if rd.u32() != eng.fingerprint:
-            raise ValueError("model fingerprint mismatch: archive was made with a different model revision, dtype, precision or engine variant (mode family, cdf, attn_bucket)")
-        prec, B, seg_len = rd.u8(), rd.varint(), rd.varint()
+        h, rd = read_header(blob)
+        if h["model"] != self.model_id:
+            raise ValueError(f"archive needs model {h['model']}, codec has {self.model_id}")
+        if h["version"] >= 3:
+            want = {"mode family": h["family"], "cdf": h["cdf"], "attn_bucket": h["attn_bucket"]}
+            have = {"mode family": "eager" if eng.mode == "graph" else eng.mode, "cdf": eng.cdf,
+                    "attn_bucket": eng.attn_bucket}
+            if want != have:
+                raise ValueError(f"archive needs engine {want}, codec has {have} "
+                                 "(or use codec.decompress(), which configures itself)")
+        if h["fingerprint"] != eng.fingerprint:
+            raise ValueError("model fingerprint mismatch: archive was made with a different model "
+                             "revision, dtype, precision or engine variant (mode family, cdf, attn_bucket)")
+        if h["version"] >= 3 and h["stack_hash"] != eng.stack_hash and not allow_stack_mismatch:
+            raise StackMismatchError(
+                f"archive was made on a different software/hardware stack (crc {h['stack_hash']:08x}; "
+                f"this machine {eng.stack_hash:08x}: {eng.stack}). Decoding is only guaranteed on the "
+                "encoder's stack; pass allow_stack_mismatch=True to try anyway (divergence is detected).")
+        prec, B, seg_len = h["prec"], h["batch"], h["seg_len"]
         if prec != eng.prec or B != eng.batch:
             raise ValueError(f"archive needs prec={prec} batch={B}; codec has {eng.prec}/{eng.batch}")
-        runs = []
+        runs, offset = [], 0
         for _ in range(rd.varint()):
             kind, n = rd.u8(), rd.varint()
             if kind == RAW:
-                runs.append((RAW, rd.take(n)))
+                runs.append((RAW, rd.take(n), n, offset))
             elif kind == ZSTD:
-                runs.append((ZSTD, rd.take(rd.varint()), n))
+                runs.append((ZSTD, rd.take(rd.varint()), n, offset))
             elif kind == LLM:
-                runs.append((LLM, rd.varint(), rd.u32(), n))
+                runs.append((LLM, rd.varint(), rd.u32(), n, offset))
             else:
                 raise ValueError(f"bad run kind {kind}")
+            offset += n
         token_counts = [(i, r[1]) for i, r in enumerate(runs) if r[0] == LLM]
         segs = self._segments(token_counts, seg_len)
         n_waves = rd.varint()
@@ -149,7 +241,12 @@ class HybridV2:
             n_words = rd.varint()
             words = np.frombuffer(rd.take(4 * n_words), dtype="<u4")
             layout = segs[w * B:(w + 1) * B]
-            decoded = eng.decode_wave(words, [n for _, _, n in layout], seg_len)
+            try:
+                decoded = eng.decode_wave(words, [n for _, _, n in layout], seg_len)
+            except IntegrityError as e:
+                r, i, n = layout[e.lanes[0]]
+                raise IntegrityError(e.lanes, where=f"wave {w}, run {r} (bytes from {runs[r][4]}), "
+                                                    f"tokens {i}..{i + n}") from None
             for (r, _, _), toks in zip(layout, decoded):
                 ids[r].extend(toks)
 
@@ -163,6 +260,6 @@ class HybridV2:
             else:
                 b = eng.detokenize(ids[i]).encode("utf-8")
                 if C.crc32(b) != r[2] or len(b) != r[3]:
-                    raise ValueError(f"CRC mismatch in run {i}: decoder diverged from encoder")
+                    raise IntegrityError([], where=f"run {i} (bytes from {r[4]}): CRC mismatch")
                 out += b
         return bytes(out)

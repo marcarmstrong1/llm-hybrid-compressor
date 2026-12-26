@@ -93,6 +93,7 @@ class TorchDecoder:
         self.torch = torch
         self.prec = prec
         w = torch.as_tensor(np.asarray(words, dtype=np.int64), device=device)
+        self.n_words = w.numel()
         self.words = torch.cat([w, torch.zeros(B + 1, dtype=torch.int64, device=device)])
         x = torch.full((B,), RANS_L, dtype=torch.int64, device=device)
         x[:n] = (self.words[0:2 * n:2] << 32) | self.words[1:2 * n:2]
@@ -123,6 +124,18 @@ class TorchDecoder:
         w = self.words[idx.clamp(0, self.words.numel() - 1)]
         self.x = torch.where(need, (x << 32) | w, x)
         self.ptr = self.ptr + need.sum()
+
+
+    def finish(self):
+        """Integrity check, free of any stored bytes: a correct decode undoes every encoder step, so each
+        lane ends in the encoder's initial state RANS_L and the stream is consumed exactly. Returns the
+        list of lanes that did not (empty if the wave decoded cleanly). If the probability tables
+        diverged, the first bad lane is the culprit; later lanes may be collateral, since they share
+        the word stream."""
+        bad = (self.x != RANS_L).nonzero().flatten().tolist()
+        if int(self.ptr) != self.n_words and not bad:
+            bad = list(range(self.x.numel()))  # stream not consumed exactly: cannot localize
+        return bad
 
 
 def logits_to_cdf(logits, prec=DEFAULT_PREC):
