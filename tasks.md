@@ -252,8 +252,11 @@ Scope follows the 2026-12-25 decision (same-machine first). Cross-hardware deter
       (1 of 6 decodes correct).
 - [x] hzip `fast` on full enwik8: 0.902 BPC (ts_zip 1.106, Nacrith 0.939) at 95 KB/s; round trip
       OK across processes and the archive is reproducible.
-- [ ] Confirm the ts_zip failure on another GPU or driver; run the Nov 2026 paper's code on the same
-      files.
+- [x] Second GPU (GPU 1, idle 2026-12-25): ts_zip also non-reproducible there (2 of 9 decodes correct
+      overall); hzip's GPU-0 enwik8 archive decodes correctly on GPU 1.
+- [ ] ts_zip on a different machine or driver; run the Nov 2026 paper's code on the same files.
+- [ ] transformers warns that `past_key_values` is renamed to `cache` (removal in 5.40). Migrate,
+      and check that the archives are unchanged (the transformers version is already in the stack hash).
 - [ ] Batch-invariant kernels for portable archives.
 - [ ] Large-file throughput: cap the segment length under 16 MB frames.
 

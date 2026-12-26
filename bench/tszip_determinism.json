@@ -1,15 +1,77 @@
 {
   "tool": "ts_zip 2024-03-02 (sha256 of tarball 4b072c6aa879195f07ba8f0e71ee88908da43df0e8daf5e8db65216124754ff1)",
-  "gpu": "NVIDIA RTX 6000 Ada, driver 595.99.02",
+  "gpu": "NVIDIA RTX 6000 Ada x2 (GPU 0 and GPU 1, same machine), driver 595.99.02",
   "input": "enwik8 (100,000,000 bytes)",
   "trials": [
-    {"cublas": "12.9.3.13", "archive": "a", "size": 13825741, "decode": "FAIL (Invalid CRC32), first wrong byte 52437021"},
-    {"cublas": "12.9.3.13", "archive": "b (second compress of same input)", "size": 13825740, "decode": "FAIL, first wrong byte 12168"},
-    {"cublas": "12.9.3.13", "archive": "a, decode retry", "decode": "FAIL, first wrong byte 6694 (differs from first failure)"},
-    {"cublas": "12.3.4.1", "archive": "c1", "size": 13825741, "decode": "OK"},
-    {"cublas": "12.3.4.1", "archive": "c2 (second compress)", "size": 13825741, "note": "differs from c1 from byte 13449373", "decode": "FAIL, first wrong byte 8634"},
-    {"cublas": "12.3.4.1", "archive": "c1, decode retry", "decode": "FAIL, first wrong byte 4466"}
+    {
+      "cublas": "12.9.3.13",
+      "archive": "a",
+      "size": 13825741,
+      "decode": "FAIL (Invalid CRC32), first wrong byte 52437021",
+      "gpu": 0
+    },
+    {
+      "cublas": "12.9.3.13",
+      "archive": "b (second compress of same input)",
+      "size": 13825740,
+      "decode": "FAIL, first wrong byte 12168",
+      "gpu": 0
+    },
+    {
+      "cublas": "12.9.3.13",
+      "archive": "a, decode retry",
+      "decode": "FAIL, first wrong byte 6694 (differs from first failure)",
+      "gpu": 0
+    },
+    {
+      "cublas": "12.3.4.1",
+      "archive": "c1",
+      "size": 13825741,
+      "decode": "OK",
+      "gpu": 0
+    },
+    {
+      "cublas": "12.3.4.1",
+      "archive": "c2 (second compress)",
+      "size": 13825741,
+      "note": "differs from c1 from byte 13449373",
+      "decode": "FAIL, first wrong byte 8634",
+      "gpu": 0
+    },
+    {
+      "cublas": "12.3.4.1",
+      "archive": "c1, decode retry",
+      "decode": "FAIL, first wrong byte 4466",
+      "gpu": 0
+    },
+    {
+      "gpu": 1,
+      "cublas": "12.3.4.1",
+      "archive": "g1a",
+      "size": 13825741,
+      "decode": "FAIL, first wrong byte 1799"
+    },
+    {
+      "gpu": 1,
+      "cublas": "12.3.4.1",
+      "archive": "g1b (second compress)",
+      "size": 13825741,
+      "note": "differs from g1a from byte 631319",
+      "decode": "OK"
+    },
+    {
+      "gpu": 1,
+      "cublas": "12.3.4.1",
+      "archive": "c1 (made on GPU 0)",
+      "decode": "FAIL"
+    }
   ],
-  "smaller_files_roundtrip_ok": ["news_2025.txt", "arxiv_2026_12.txt", "enwik8_1M", "enwik8_10M"],
-  "summary": "Compression is not reproducible run to run, and 1 of 6 decodes of a 100 MB archive succeeded on the same machine."
+  "smaller_files_roundtrip_ok": [
+    "news_2025.txt",
+    "arxiv_2026_12.txt",
+    "enwik8_1M",
+    "enwik8_10M"
+  ],
+  "summary": "Compression is not reproducible run to run on either GPU; 2 of 9 decodes of a 100 MB archive were correct.",
+  "hzip_same_test": "hzip fast: two compressions byte-identical; decode correct in a separate process on GPU 0 and on GPU 1 (archive made on GPU 0)."
 }

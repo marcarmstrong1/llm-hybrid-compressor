@@ -13,21 +13,23 @@ One RTX 6000 Ada (GPU 0, idle), same files, same harness (`bench/run.py`, tag `s
 | arXiv Dec-2026 (1.38 MB, unseen) | 1.185, **604 KB/s** | 0.994, 139 KB/s | **0.930**, 81 KB/s | 2.340 |
 | enwik8 first 1 MB | 1.115, 459 KB/s | 0.935, 69 KB/s | **0.808**, 75 KB/s | 2.248 |
 | enwik8 first 10 MB | 1.146, 689 KB/s | 0.919, 82 KB/s² | **0.772**, 45 KB/s² | 2.164 |
-| enwik8 (100 MB) | 1.106 (matches the published 13,825,741 B), ~668 KB/s, **decode failed 5 of 6 times** | **0.902**, 95 KB/s, round trip OK, archive reproducible | – | – |
+| enwik8 (100 MB) | 1.106 (matches the published 13,825,741 B), ~668 KB/s, **2 of 9 decodes correct** | **0.902**, 95 KB/s, round trip OK on both GPUs, archive reproducible | – | – |
 
 ¹ Tiny files cannot fill the batch (ts_zip is slow there too). ² B=1024 / B=512 runs. hzip speed
 varies with the auto-chosen segment length (see item 4 at the end).
 
 **ts_zip reproducibility** (`bench/tszip_determinism.json`): on full enwik8, two compressions
-of the same input gave different archives, and only 1 of 6 decodes was correct. Failures started at
+of the same input gave different archives (on both GPUs), and only 2 of 9 decodes were correct, on
+either GPU, including an archive made on GPU 0 and decoded on GPU 1. Failures started at
 different bytes on each attempt (as early as byte 4,466). This happened with both the current CUDA 12
 cuBLAS (12.9) and an early-2024 one (12.3), on driver 595.99. The four smaller files round-tripped.
 The cause (ts_zip's own kernels or this driver/GPU) is unknown. ts_zip advertises results that do not
-depend on the GPU, and on this machine it was not reproducible even on one GPU. Report this carefully,
-as observed on one machine; ideally confirm on a second GPU or driver.
+depend on the GPU, and on this machine it was not reproducible even on one GPU. Reproduced on a
+second GPU of the same model; still one machine and one driver, so report it carefully.
 
-hzip is byte-identical across repeated runs and processes, and round-trips the 100 MB file
-(`bench/determinism.py` for the controlled study; the integrity checks catch divergence).
+hzip is byte-identical across repeated runs and processes, and round-trips the 100 MB file. The
+archive made on GPU 0 also decodes correctly on GPU 1 (same card model and stack).
+(`bench/determinism.py` has the controlled study; the integrity checks catch divergence.)
 
 ## Published systems (not rerun here)
 
@@ -64,7 +66,8 @@ hazards, and the ts_zip reproducibility failure; (3) the v1 reproduction finding
 defensible as "fastest LLM compressor" (ts_zip) or as "first batched LLM compressor".
 
 ## To strengthen before writing
-1. Confirm the ts_zip failure on another GPU or driver (GPU 1 when idle; a different machine).
+1. ~~Confirm the ts_zip failure on another GPU~~ (done: reproduced on GPU 1). A different machine or
+   driver would still help.
 2. Run the Nov 2026 paper's public code on this GPU on the same files.
 3. Add batch-invariant kernels (cross-shape and cross-GPU determinism) so hzip is also portable.
 4. Tune the throughput for large files (a segment cap around 1024 under 16 MB frames; enwik8 ran at

@@ -82,15 +82,15 @@ requirement:
   no output, never silently wrong bytes.
 - **Tested under stress.** Archives are byte-identical across repeated runs, fresh processes, a
   fragmented GPU allocator, heavy concurrent GPU load and host programs changing PyTorch's precision
-  flags (`bench/determinism.py`). The full 100 MB enwik8 round-trips and recompresses to the identical
-  archive.
+  flags (`bench/determinism.py`). The full 100 MB enwik8 round-trips, recompresses to the identical
+  archive, and an archive written on one GPU decodes on another of the same model.
 - **Self-describing archives.** The model, engine settings and a hash of the software stack are in the
   header; `hzip decompress` configures itself, and `hzip info --check-stack` tells you whether this
   machine can decode a file.
 
-For comparison: on full enwik8, on this machine, ts_zip produced a different archive on each run and
-decoded correctly in 1 of 6 attempts (log: [`bench/tszip_determinism.json`](bench/tszip_determinism.json)).
-We have not determined the cause and have seen it on only one machine. It shows how easily neural
+For comparison: on full enwik8, on both GPUs of this machine, ts_zip produced a different archive on
+each run and decoded correctly in 2 of 9 attempts (log: [`bench/tszip_determinism.json`](bench/tszip_determinism.json)).
+We have not determined the cause and have seen it on only one machine and driver. It shows how easily neural
 compression breaks.
 
 ### The limit, stated plainly
