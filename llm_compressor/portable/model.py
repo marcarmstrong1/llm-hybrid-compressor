@@ -22,6 +22,7 @@ from . import intops as I
 F_H = 20
 G_NORM = 10
 PROB_BITS = 15          # attention probabilities: Q.15, so p * v fits in 31 bits
+KV_SHIFT_MAX = 15       # K/V cache shifts; larger means |value| > 2^(KV_SHIFT_MAX + 15 - F_H) = 1024
 SPEC = "hzint-1"
 
 
@@ -193,6 +194,7 @@ class IntLM:
         self.eps60 = mp_const(lambda mp: mp.mpf(cfg.rms_norm_eps), 60)
         self.cl = mp_const(lambda mp: mp.log(mp.e, 2) / mp.sqrt(self.d), 30)       # log2(e)/sqrt(d), Q.30
         self.l2e = I.log2e_q30()
+        self.kv_flag = torch.zeros((), dtype=torch.int32, device=self.device)
         self.attn_lim_base = I.ceil_sqrt_int(576 * self.d)  # ceil(24 sqrt(d)): natural-units clamp of 24
         self.V = cfg.vocab_size
         self.spec = f"{SPEC}-w{wbits}"
@@ -251,8 +253,11 @@ class IntLM:
     def kv_quant(self, k):
         """(…, d) at F_H -> (kq, rk): 16-bit plus shift; |kq << rk| < 2^31 is checked in check mode."""
         kq, rk = I.quant_po2(k)
+        # spec limit: shifts above KV_SHIFT_MAX are an error on every device (the tensor-core attention
+        # kernel keeps vq << rv in int32). Recorded in a device flag, so no host sync and graph-safe.
+        torch.maximum(self.kv_flag, (rk.amax() > KV_SHIFT_MAX).to(torch.int32), out=self.kv_flag)
         if self.check:
-            assert int(rk.max()) <= 15
+            assert int(rk.max()) <= KV_SHIFT_MAX
         return kq, rk
 
     def _attention(self, q, kq, rk, vq, rv, mask):

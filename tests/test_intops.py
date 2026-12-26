@@ -75,8 +75,9 @@ def test_exp2_neg_against_mpmath(dev):
 
 
 @pytest.mark.skipif(not GPU, reason="set RUN_GPU=1")
-@pytest.mark.parametrize("R,KVH,L", [(4, 8, 1), (4, 8, 37), (7, 2, 300), (4, 3, 1024)])
-def test_attn_decode_kernel_matches_reference(R, KVH, L):
+@pytest.mark.parametrize("impl", ["tc", "simt"])
+@pytest.mark.parametrize("R,KVH,L", [(4, 8, 1), (4, 8, 37), (7, 2, 300), (4, 3, 1024), (15, 1, 129)])
+def test_attn_decode_kernel_matches_reference(R, KVH, L, impl):
     from llm_compressor.portable import kernels as K
     from llm_compressor.portable import model as M
     torch.manual_seed(L)
@@ -88,15 +89,19 @@ def test_attn_decode_kernel_matches_reference(R, KVH, L):
     k = (torch.randn(B, KVH, S, d, dtype=torch.float64) * (1 << 23)).long()
     k[:, :, 5] *= 100
     v = (torch.randn(B, KVH, S, d, dtype=torch.float64) * (1 << 21)).long()
+    v[:, :, 9, 0] = 32639 << 15                     # the largest value the spec allows: rv = 15
+    v[:, :, 9, 1] = -(32639 << 15)
     qq, rq = I.quant_po2(q)
     kq, rk = I.quant_po2(k)
     vq, rv = I.quant_po2(v)
+    assert int(rv.max()) == 15
     cl = M.mp_const(lambda mp: mp.log(mp.e, 2) / mp.sqrt(d), 30)
     lb = I.ceil_sqrt_int(576 * d)
     ref = M.attend(qq, rq, kq[:, :, :L], rk[:, :, :L], vq[:, :, :L], rv[:, :, :L], None, cl, lb)
     got = K.attn_decode(qq.to(dev), rq.to(dev), kq.to(torch.int16).to(dev).contiguous(),
                         rk.to(torch.int8).to(dev).contiguous(), vq.to(torch.int16).to(dev).contiguous(),
-                        rv.to(torch.int8).to(dev).contiguous(), torch.tensor([L], device=dev), cl, lb)
+                        rv.to(torch.int8).to(dev).contiguous(), torch.tensor([L], device=dev), cl, lb,
+                        impl=impl)
     assert torch.equal(got.cpu(), ref)
 
 
@@ -148,3 +153,16 @@ def test_freqs_cdf_kernel_matches_reference():
     got = K.freqs_cdf(lg.cuda(), lm.l2e, 32 << M.F_H, 28)
     assert torch.equal(got.cpu(), ref)
     assert (ref[:, -1] == 1 << 28).all()
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+def test_kv_range_flag(dev):
+    from llm_compressor.portable import model as M
+    lm = _intlm_stub(check=False, kv_flag=torch.zeros((), dtype=torch.int32, device=dev))
+    ok = torch.tensor([[32639 << 15, 5]], device=dev)
+    lm.kv_quant(ok)
+    assert int(lm.kv_flag) == 0
+    lm.kv_quant(torch.tensor([[(32639 << 15) + (1 << 14)]], device=dev))  # rounds past 32639 -> shift 16
+    assert int(lm.kv_flag) == 1
+    lm.kv_quant(ok)
+    assert int(lm.kv_flag) == 1                    # sticky until the engine resets it

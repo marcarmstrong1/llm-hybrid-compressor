@@ -95,7 +95,7 @@ def _attn_decode_kernel(QQ, RQ, KQ, RK, VQ, RV, O, LEN, T1, T2,
     tl.store(O + b * so_b + h * so_h + r_idx[:, None] * so_r + d_idx[None, :], o, mask=rmask[:, None])
 
 
-def attn_decode(qq, rq, kq, rk, vq, rv, kv_len, cl, lim_base, BS=16):
+def attn_decode(qq, rq, kq, rk, vq, rv, kv_len, cl, lim_base, BS=None, impl="tc"):
     """Decode-step attention, equal to ``model.attend(..., mask=None)`` over the first kv_len keys.
 
     qq: (B, KVH, R, d) int64, rq: (B, KVH, R, 1) int64; kq/vq: (B, KVH, S, d) int16 contiguous;
@@ -107,13 +107,131 @@ def attn_decode(qq, rq, kq, rk, vq, rv, kv_len, cl, lim_base, BS=16):
     rq = rq.reshape(B, KVH, R).contiguous()
     o = torch.empty((B, KVH, R, D), dtype=torch.int64, device=qq.device)
     t1, t2 = I.exp_tables_on(qq.device)
-    RP = triton.next_power_of_2(R)
-    _attn_decode_kernel[(B, KVH)](
+    if impl == "tc":   # int8 tensor cores; needs a spare tile row for the ones trick
+        kern, RP, BS = _attn_decode_tc_kernel, max(16, triton.next_power_of_2(R + 1)), BS or 32
+    else:              # plain CUDA-core reference kernel
+        kern, RP, BS = _attn_decode_kernel, triton.next_power_of_2(R), BS or 16
+    kern[(B, KVH)](
         qq, rq, kq, rk, vq, rv, o, kv_len, t1, t2, cl, lim_base, R,
         qq.stride(0), qq.stride(1), qq.stride(2), kq.stride(0), kq.stride(1), kq.stride(2),
         rq.stride(0), rq.stride(1), o.stride(0), o.stride(1), o.stride(2),
         RP=RP, D=D, BS=BS, num_warps=4)
     return o
+
+
+# ---------------------------------------------------------------------------------------------
+# tensor-core decode attention: same arithmetic as _attn_decode_kernel, both products on int8 limbs.
+# Q.K: q = qh*256 + ql, k = kh*256 + kl (|x| <= Q16_MAX), four int8 dots recombined exactly in int64.
+# P.V: p in [0, 2^15] is shifted to p' = p - 2^14 (two int8 limbs), w = vq << rv (|w| < 2^30) is cut
+# into four int8 limbs, and sum p*w = sum p'*w + 2^14 * sum w, where sum w comes from a spare tile row
+# holding ones. Every int32 accumulator stays below 2^14 * L.
+
+@triton.jit
+def _limb_split(x):
+    lo = ((x + 128) & 255) - 128
+    return (x - lo) >> 8, lo
+
+
+@triton.jit
+def _qk_limbs(qh, ql, kh, kl):
+    hh = tl.dot(qh, kh, out_dtype=tl.int32).to(tl.int64)
+    mid = tl.dot(qh, kl, out_dtype=tl.int32).to(tl.int64) + tl.dot(ql, kh, out_dtype=tl.int32).to(tl.int64)
+    ll = tl.dot(ql, kl, out_dtype=tl.int32).to(tl.int64)
+    return (hh << 16) + (mid << 8) + ll
+
+
+@triton.jit
+def _attn_decode_tc_kernel(QQ, RQ, KQ, RK, VQ, RV, O, LEN, T1, T2,
+                           cl, lim_base, R,
+                           sq_b, sq_h, sq_r, sk_b, sk_h, sk_s, sr_b, sr_h, so_b, so_h, so_r,
+                           RP: tl.constexpr, D: tl.constexpr, BS: tl.constexpr):
+    b = tl.program_id(0)
+    h = tl.program_id(1)
+    L = tl.load(LEN)
+    r_idx = tl.arange(0, RP)
+    d_idx = tl.arange(0, D)
+    rmask = r_idx < R
+    q = tl.load(QQ + b * sq_b + h * sq_h + r_idx[:, None] * sq_r + d_idx[None, :],
+                mask=rmask[:, None], other=0).to(tl.int32)                       # (RP, D)
+    qh, ql = _limb_split(q)
+    qh = qh.to(tl.int8)
+    ql = ql.to(tl.int8)
+    rq = tl.load(RQ + b * sr_b + h * sr_h + r_idx, mask=rmask, other=0).to(tl.int64)
+    kbase = KQ + b * sk_b + h * sk_h
+    vbase = VQ + b * sk_b + h * sk_h
+    rkbase = RK + b * (sk_b // D) + h * (sk_h // D)
+    rvbase = RV + b * (sk_b // D) + h * (sk_h // D)
+    cl64 = tl.full((1,), cl, tl.int64)
+    NEG = -(1 << 62)
+    m = tl.full((RP,), NEG, tl.int64)
+    for s0 in range(0, L, BS):
+        s_idx = s0 + tl.arange(0, BS)
+        smask = s_idx < L
+        kt = tl.load(kbase + s_idx[None, :] * sk_s + d_idx[:, None], mask=smask[None, :], other=0).to(tl.int32)
+        kh, kl = _limb_split(kt)
+        dot = _qk_limbs(qh, ql, kh.to(tl.int8), kl.to(tl.int8))                  # (RP, BS)
+        rk = tl.load(rkbase + s_idx, mask=smask, other=0).to(tl.int64)
+        sc = tl.where(smask[None, :], dot << rk[None, :], NEG)
+        m = tl.maximum(m, tl.max(sc, axis=1))
+    z = tl.maximum(24 - rq, 0)
+    e_lim = 40 - rq - z
+    lb = tl.full((RP,), lim_base, tl.int64)
+    lim = tl.where(e_lim >= 0, lb << tl.maximum(e_lim, 0), _round_shift(lb, tl.maximum(-e_lim, 0)))
+    tsh = 50 - rq - z
+    one_row = (r_idx == R)[:, None]
+    real = rmask[:, None]
+    a0 = tl.zeros((RP, D), tl.int32)   # p' lo limb x w limbs 0..3
+    a1 = tl.zeros((RP, D), tl.int32)
+    a2 = tl.zeros((RP, D), tl.int32)
+    a3 = tl.zeros((RP, D), tl.int32)
+    b0 = tl.zeros((RP, D), tl.int32)   # p' hi limb x w limbs 0..3
+    b1 = tl.zeros((RP, D), tl.int32)
+    b2 = tl.zeros((RP, D), tl.int32)
+    b3 = tl.zeros((RP, D), tl.int32)
+    den = tl.zeros((RP,), tl.int64)
+    for s0 in range(0, L, BS):
+        s_idx = s0 + tl.arange(0, BS)
+        smask = s_idx < L
+        kt = tl.load(kbase + s_idx[None, :] * sk_s + d_idx[:, None], mask=smask[None, :], other=0).to(tl.int32)
+        kh, kl = _limb_split(kt)
+        dot = _qk_limbs(qh, ql, kh.to(tl.int8), kl.to(tl.int8))
+        rk = tl.load(rkbase + s_idx, mask=smask, other=0).to(tl.int64)
+        sc = dot << rk[None, :]
+        delta = _round_shift(sc - m[:, None], z[:, None])
+        delta = tl.maximum(delta, -lim[:, None])
+        t = _round_shift(delta * cl64, tsh[:, None])
+        p = (_exp2_neg(t, T1, T2) + (1 << 14)) >> 15
+        p = tl.where(smask[None, :] & real, p, 0)
+        den += tl.sum(p, axis=1)
+        pp = tl.where(real, p - (1 << 14), tl.where(one_row & smask[None, :], 1, 0)).to(tl.int32)
+        ph, pl = _limb_split(pp)
+        ph = tl.where(one_row, 0, ph).to(tl.int8)
+        pl = tl.where(one_row, pp, pl).to(tl.int8)
+        v = tl.load(vbase + s_idx[:, None] * sk_s + d_idx[None, :], mask=smask[:, None], other=0).to(tl.int32)
+        rv = tl.load(rvbase + s_idx, mask=smask, other=0).to(tl.int32)
+        w = v << rv[:, None]                                                        # (BS, D), |w| < 2^30
+        w1, w0 = _limb_split(w)
+        w2, w1 = _limb_split(w1)
+        w3, w2 = _limb_split(w2)
+        w0 = w0.to(tl.int8)
+        w1 = w1.to(tl.int8)
+        w2 = w2.to(tl.int8)
+        w3 = w3.to(tl.int8)
+        a0 += tl.dot(pl, w0, out_dtype=tl.int32)
+        a1 += tl.dot(pl, w1, out_dtype=tl.int32)
+        a2 += tl.dot(pl, w2, out_dtype=tl.int32)
+        a3 += tl.dot(pl, w3, out_dtype=tl.int32)
+        b0 += tl.dot(ph, w0, out_dtype=tl.int32)
+        b1 += tl.dot(ph, w1, out_dtype=tl.int32)
+        b2 += tl.dot(ph, w2, out_dtype=tl.int32)
+        b3 += tl.dot(ph, w3, out_dtype=tl.int32)
+    lo = a0.to(tl.int64) + (a1.to(tl.int64) << 8) + (a2.to(tl.int64) << 16) + (a3.to(tl.int64) << 24)
+    hi = b0.to(tl.int64) + (b1.to(tl.int64) << 8) + (b2.to(tl.int64) << 16) + (b3.to(tl.int64) << 24)
+    sp = lo + (hi << 8)                                                             # sum p' w (real rows)
+    sw = tl.sum(tl.where(one_row, lo, 0), axis=0)                                   # sum w (the ones row)
+    num = sp + (sw[None, :] << 14)
+    o = _floordiv(2 * num + den[:, None], 2 * den[:, None])
+    tl.store(O + b * so_b + h * so_h + r_idx[:, None] * so_r + d_idx[None, :], o, mask=rmask[:, None])
 
 
 # ---------------------------------------------------------------------------------------------

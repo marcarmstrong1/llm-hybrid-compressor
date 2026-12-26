@@ -13,6 +13,11 @@ from ..v2.container import IntegrityError
 from .model import IntLM
 
 
+class KVRangeError(ValueError):
+    """A K/V value exceeded the hzint spec's cache range (shift > KV_SHIFT_MAX). Deterministic on every
+    device, so the encoder can route the block to the fallback codec."""
+
+
 class IntLockstep:
     def __init__(self, model_id, batch=64, device="cuda", wbits=16, max_seg_len=1024, prec=rans.DEFAULT_PREC,
                  check=False):
@@ -97,6 +102,10 @@ class IntLockstep:
             self._g_out = self._step_eager(self._g_inp, self._g_pos)
         self._graph, self._graph_cache = g, self._cache
 
+    def _check_kv_range(self):
+        if int(self.lm.kv_flag):
+            raise KVRangeError("K/V value outside the hzint cache range (shift > KV_SHIFT_MAX)")
+
     # ------------------------------------------------------------------ waves (as LockstepLM)
     @torch.inference_mode()
     def encode_wave(self, segs, seg_len):
@@ -111,6 +120,7 @@ class IntLockstep:
         S = torch.empty((T, B), dtype=torch.int64, device=self.device)
         F = torch.empty((T, B), dtype=torch.int64, device=self.device)
         inp = torch.full((B,), self.start_id, dtype=torch.int64, device=self.device)
+        self.lm.kv_flag.zero_()
         for t in range(T):
             tgt = toks[:, t]
             cdf = self.step_cdf(inp, t)
@@ -118,6 +128,7 @@ class IntLockstep:
             S[t] = s
             F[t] = cdf.gather(1, tgt[:, None] + 1)[:, 0] - s
             inp = tgt
+        self._check_kv_range()
         lengths = np.array([len(s) for s in segs])
         S, F = S[:, :n].cpu().numpy(), F[:, :n].cpu().numpy()
         active = np.arange(T)[:, None] < lengths[None, :]
@@ -136,10 +147,12 @@ class IntLockstep:
         out = torch.empty((T, B), dtype=torch.int64, device=self.device)
         inp = torch.full((B,), self.start_id, dtype=torch.int64, device=self.device)
         start = torch.tensor(self.start_id, dtype=torch.int64, device=self.device)
+        self.lm.kv_flag.zero_()
         for t in range(T):
             sym = dec.step(self.step_cdf(inp, t), active[t])
             out[t] = sym
             inp = torch.where(active[t], sym, start)
+        self._check_kv_range()
         bad = [j for j in dec.finish() if j < n]
         if bad:
             raise IntegrityError(bad)

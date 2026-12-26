@@ -289,8 +289,14 @@ Scope follows the 2026-12-25 decision (same-machine first). Cross-hardware deter
       with requantization epilogue) and `freqs_cdf` (remainder to the first max *e*, as in `IntLM.freqs`).
       Bit-exact vs the reference (tests in `tests/test_intops.py`); graph engine still equals the CPU.
       Llama-1B B=256: 7398 / 4003 / 2781 tok/s at t = 8 / 512 / 1016 (35 / 64 / 92 ms per step).
-- [ ] Faster attention kernel (int8 limbs on tensor cores; attention is now most of the step and grows
-      with t), then fused rmsnorm / rope / kv_quant / silu.
+- [x] Tensor-core decode attention (`kernels._attn_decode_tc_kernel`, default; the CUDA-core kernel stays
+      as `impl="simt"`): Q.K and P.V on int8 limbs, p shifted by 2^14 with a ones row for the correction.
+      Same bits as `attend`; 0.93 ms per layer at L=1016 vs 3.86. Spec limit KV_SHIFT_MAX = 15 (|K/V| <=
+      1024) is flagged on every device and raises `KVRangeError` at the end of the wave.
+      Llama-1B B=256: 7377 / 6166 / 5350 tok/s at t = 8 / 512 / 1016 (35 / 42 / 48 ms per step).
+- [ ] Fuse the elementwise int64 ops (rmsnorm, rope, kv_quant, q quant, silu, residuals): about 25 of the
+      35 ms GPU time per step at short context, spread over ~8000 small kernels. GEMMs are 7 ms.
+- [ ] Codec: route a `KVRangeError` block to the fallback codec.
 - [ ] Container v4 portable flag; cross-device and cross-stack validation.
 
 ---
