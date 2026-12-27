@@ -301,7 +301,16 @@ Scope follows the 2026-12-25 decision (same-machine first). Cross-hardware deter
       reference path for 4 x 200 news steps on Qwen2.5-0.5B and Llama-3.2-1B.
       B=256, tok/s at t = 8 / 512 / 1016: Llama-1B 21196 / 12057 / 9794; Qwen-0.5B 34011 / 23958 / 19010.
       Llama-1B step GPU time 11 ms: GEMMs 7.0, freqs_cdf 1.6, attention 1.1, the rest 1.1.
-- [ ] GEMM tuning (tile sizes / split-K for M = 256; the LM head is the largest) and a faster freqs_cdf.
+- [x] GEMM tile tuning (`kernels._gemm_cfg`, sweep of BM/BN/BK/warps/stages at M = 256; every config gives
+      the same integers): 8-15% per GEMM, LM head 2.40 -> 2.10 ms. Engine, clean A/B on an idle GPU:
+      Llama-1B 20.0K / 12.1K / 9.75K -> 21.0K / 13.1K / 10.3K tok/s at t = 8 / 512 / 1016; Qwen-0.5B
+      unchanged (±1%). The LM head is still ~4x its weight-read bound: split-K or a vocab-pruned head next.
+- [ ] Faster freqs_cdf (1.6 ms of the 11 ms Llama-1B step).
+- [ ] Portable peak memory: ~27 GB for Llama-1B at B=256 (`balanced` ~12 GB). Find what dominates
+      (int16 K/V + per-row shifts, int64 activations, the (B, V+1) int64 CDF).
+- [x] Portable end to end (hzip, one RTX 6000 Ada, before GEMM tuning): arXiv Dec-2026 0.930 bits/byte
+      (= balanced), 52 / 51 KB/s compress / decompress; news_2025 0.829. CPU lanes trimmed to the real
+      segments (bit-identical; 300-byte CPU compress 284 s -> 1.5 s).
 - [x] Codec: `HybridV2(portable=True)` writes container v4; a `KVRangeError` wave sends its runs to zstd.
       hzip preset `portable` (Llama-3.2-1B, B=256); with no idle GPU a portable codec runs on the CPU.
       Tests: `tests/test_portable_codec.py` (CPU round trips incl. empty/1-byte/unicode/binary/mixed,
@@ -311,7 +320,7 @@ Scope follows the 2026-12-25 decision (same-machine first). Cross-hardware deter
 - [ ] Cross-machine validation: `bench/colab_portable.ipynb` (fixtures in `bench/fixtures/portable/`,
       dry-run on this CPU: all bit-exact). Run on Colab T4 / L4 / A100. Also: Llama-1B fixtures (gated
       model) and the bf16 negative control (needs a v3 fixture made on a GPU here).
-- [ ] Run the GPU tests for this change once a GPU is idle (both were busy with another user's jobs).
+- [x] GPU tests for the codec change: full suite 201 passed (RUN_GPU=1), portable suites 60 passed.
 - [ ] bf16 v3 fingerprint records revision "?" under transformers 5 (`config._commit_hash` is gone);
       use `portable.model.resolve_revision` there too (changes v3 fingerprints: old archives refused).
 

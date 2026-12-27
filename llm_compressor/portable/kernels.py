@@ -331,6 +331,16 @@ def _limb_gemm_kernel(XH, XL, WH, WL, R, MC, KE, BIAS, RES, Y, M, N, K, fx_minus
     tl.store(Y + rm[:, None] * sy + rn[None, :], y, mask=mmask[:, None] & nmask[None, :])
 
 
+def _gemm_cfg(N, K):
+    """Tile config (BM, BN, BK, num_warps, num_stages) by weight shape, from a sweep on an RTX 6000 Ada
+    (M = 256). Integer results do not depend on the tiling, so this only changes speed, never bits."""
+    if N >= 65536:                     # LM head
+        return (64, 128, 128, 8, 2)
+    if N >= 3072:                      # fused qkv, gate/up
+        return (64, 128, 64, 8, 4)
+    return (64, 64, 128, 4, 4)         # o, down, small qkv
+
+
 def limb_linear(x, Fx, p, F_out, res=None, cfg=None):
     """Fused ``IntLM._qlinear``: x (M, K) int64 at F = Fx -> (M, N) int64 at F_out (+ res, if given)."""
     from .model import F_H
@@ -344,7 +354,7 @@ def limb_linear(x, Fx, p, F_out, res=None, cfg=None):
     M = x.shape[0]
     y = torch.empty((M, N), dtype=torch.int64, device=x.device)
     bias = p["b"] if p["b"] is not None else p["m"]
-    BM, BN, BK, nw, ns = cfg or (64, 64, 64, 4, 3)
+    BM, BN, BK, nw, ns = cfg or _gemm_cfg(N, K)
     grid = (triton.cdiv(M, BM), triton.cdiv(N, BN))
     if res is not None:
         assert res.shape == (M, N) and res.dtype == torch.int64
