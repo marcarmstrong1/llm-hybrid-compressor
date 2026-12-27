@@ -115,3 +115,52 @@ def test_cli_stdin_stdout():
     back = subprocess.run(py + ["decompress", "-"], input=hz.stdout, capture_output=True, env=env, cwd=ROOT,
                           check=True)
     assert back.stdout == NEWS
+
+
+# ------------------------------------------------------------------ CPU: defaults and model access
+def test_default_preset_is_portable():
+    from hzip import presets as P
+    assert P.DEFAULT == "portable" and P.PRESETS["portable"]["portable"]
+    assert P.PRESETS["portable-fast"]["portable"] and P.PRESETS["portable-fast"]["model_id"].startswith("Qwen/")
+    assert set(P.DESCRIPTIONS) == set(P.PRESETS)
+
+
+def _gated_error():
+    class GatedRepoError(Exception):   # stands in for huggingface_hub's (detected by name and text)
+        pass
+    try:
+        try:
+            raise GatedRepoError("401 Client Error: access to model is restricted")
+        except GatedRepoError as inner:
+            raise OSError("You are trying to access a gated repo.") from inner
+    except OSError as e:
+        return e
+
+
+def test_gated_model_gives_instructions(monkeypatch, capsys):
+    import hzip
+    from hzip.cli import main
+    from llm_compressor.v2 import codec as V
+
+    def refuse(**kw):
+        raise _gated_error()
+    monkeypatch.setattr(V, "HybridV2", refuse)
+    monkeypatch.setattr(hzip, "_CODECS", {})
+    with pytest.raises(hzip.ModelAccessError, match="accept the license"):
+        hzip.get_codec("portable", device="cpu")
+    monkeypatch.setattr(hzip, "_CPU_FALLBACK", [True])   # CPU, without probing (or claiming) a GPU
+    assert main(["-q", "compress", "-p", "portable", str(ROOT / "news_2025.txt"), "-o", os.devnull, "-f"]) == 1
+    err = capsys.readouterr().err
+    assert "gated model" in err and "hf auth login" in err and "portable-fast" in err
+
+
+def test_unrelated_load_errors_pass_through(monkeypatch):
+    import hzip
+    from llm_compressor.v2 import codec as V
+
+    def broken(**kw):
+        raise KeyError("something else")
+    monkeypatch.setattr(V, "HybridV2", broken)
+    monkeypatch.setattr(hzip, "_CODECS", {})
+    with pytest.raises(KeyError):
+        hzip.get_codec("portable", device="cpu")

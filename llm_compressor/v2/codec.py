@@ -32,20 +32,22 @@ def read_header(blob: bytes):
     if rd.take(2) != C.MAGIC:
         raise ValueError("not a Hybrid-LLM v2 archive")
     ver = rd.u8()
-    if ver not in (2, 3, C.PORTABLE_VERSION, C.CARRY_VERSION):
+    if ver not in (2, 3, C.PORTABLE_VERSION, C.CARRY_VERSION, C.STACK_TEXT_VERSION):
         raise ValueError(f"unsupported archive version {ver}")
     h = {"version": ver, "portable": ver in (C.PORTABLE_VERSION, C.CARRY_VERSION)}
     code = rd.varint()
     h["model"] = C.MODEL_REGISTRY[code] if code else rd.take(rd.varint()).decode()
     h["fingerprint"] = rd.u32()
-    if ver == 3:
+    if ver in (3, C.STACK_TEXT_VERSION):
         h["stack_hash"] = rd.u32()
+        h["stack"] = rd.take(rd.varint()).decode() if ver == C.STACK_TEXT_VERSION else None
         h["family"] = {v: k for k, v in FAMILY_CODES.items()}[rd.u8()]
         h["cdf"] = {v: k for k, v in CDF_CODES.items()}[rd.u8()]
         h["attn_bucket"] = rd.varint()
     h["prec"], h["batch"], h["seg_len"] = rd.u8(), rd.varint(), rd.varint()
     h["carry"] = rd.varint() if ver == C.CARRY_VERSION else 0
     h["flags"] = rd.u8() if ver >= 3 else 0
+    h["bf16"] = ver in (3, C.STACK_TEXT_VERSION)   # the stack-bound engines (v3 engine fields)
     return h, rd
 
 
@@ -198,7 +200,8 @@ class HybridV2:
                 runs[i] = (k, runs[i][1], payload)
 
         out = bytearray(C.MAGIC)
-        out.append((C.CARRY_VERSION if self.carry else C.PORTABLE_VERSION) if self.portable else C.VERSION)
+        out.append((C.CARRY_VERSION if self.carry else C.PORTABLE_VERSION) if self.portable
+                   else C.STACK_TEXT_VERSION)
         code = C.MODEL_CODES.get(self.model_id, 0)
         put_varint(out, code)
         if code == 0:
@@ -209,6 +212,9 @@ class HybridV2:
             out += struct.pack("<I", eng.fingerprint)
         else:
             out += struct.pack("<II", eng.fingerprint, eng.stack_hash)
+            st = eng.stack.encode()
+            put_varint(out, len(st))
+            out += st
             out.append(FAMILY_CODES["eager" if eng.mode == "graph" else eng.mode])
             out.append(CDF_CODES[eng.cdf])
             put_varint(out, eng.attn_bucket)
@@ -258,7 +264,7 @@ class HybridV2:
         if h["portable"] != self.portable:
             raise ValueError(f"archive is {'portable (v4)' if h['portable'] else 'bf16 (v3)'}, codec is "
                              f"{'portable' if self.portable else 'bf16'} (codec.decompress() configures itself)")
-        if h["version"] == 3:
+        if h["bf16"]:
             want = {"mode family": h["family"], "cdf": h["cdf"], "attn_bucket": h["attn_bucket"]}
             have = {"mode family": "eager" if eng.mode == "graph" else eng.mode, "cdf": eng.cdf,
                     "attn_bucket": eng.attn_bucket}
@@ -271,11 +277,14 @@ class HybridV2:
                                  f"revision or integer spec (this codec: {eng.spec_string})")
             raise ValueError("model fingerprint mismatch: archive was made with a different model "
                              "revision, dtype, precision or engine variant (mode family, cdf, attn_bucket)")
-        if h["version"] == 3 and h["stack_hash"] != eng.stack_hash and not allow_stack_mismatch:
+        if h["bf16"] and h["stack_hash"] != eng.stack_hash and not allow_stack_mismatch:
+            made = (f"made on: {h['stack']}" if h["stack"] else
+                    f"made on a stack with crc {h['stack_hash']:08x} (a v3 archive records only the crc)")
             raise StackMismatchError(
-                f"archive was made on a different software/hardware stack (crc {h['stack_hash']:08x}; "
-                f"this machine {eng.stack_hash:08x}: {eng.stack}). Decoding is only guaranteed on the "
-                "encoder's stack; pass allow_stack_mismatch=True to try anyway (divergence is detected).")
+                f"archive was made on a different software/hardware stack.\n  {made}\n  this machine: "
+                f"{eng.stack}\nDecoding is only guaranteed on the encoder's stack: install those versions "
+                "(and use that GPU model), or pass allow_stack_mismatch=True to try anyway (divergence is "
+                "detected, never silent).")
         prec, B, seg_len = h["prec"], h["batch"], h["seg_len"]
         if prec != eng.prec or B != eng.batch:
             raise ValueError(f"archive needs prec={prec} batch={B}; codec has {eng.prec}/{eng.batch}")

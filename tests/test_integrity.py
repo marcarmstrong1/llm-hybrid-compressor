@@ -37,8 +37,9 @@ def test_header_is_self_describing(codec, blob):
     from llm_compressor.v2 import codec as V
     h, _ = V.read_header(blob)
     assert (h["version"], h["model"], h["family"], h["cdf"], h["attn_bucket"], h["batch"]) == \
-        (3, MODEL, "eager", "triton", 128, 4)
+        (6, MODEL, "eager", "triton", 128, 4)
     assert h["stack_hash"] == codec.engine.stack_hash
+    assert h["stack"] == codec.engine.stack and "torch=" in h["stack"]   # readable, not only a crc
     V._CODECS[(MODEL, 4, 28, "graph", "triton", 128, "cuda")] = codec  # reuse the loaded model
     assert V.decompress(blob) == TEXT
 
@@ -80,9 +81,30 @@ def test_stack_mismatch_is_refused_then_allowed(codec, blob):
     i = blob.index(h["stack_hash"].to_bytes(4, "little"))
     bad = bytearray(blob)
     bad[i] ^= 0xFF
-    with pytest.raises(StackMismatchError):
+    with pytest.raises(StackMismatchError) as e:
         codec.decompress(bytes(bad))
+    assert codec.engine.stack in str(e.value) and "made on:" in str(e.value)   # says what to install
     assert codec.decompress(bytes(bad), allow_stack_mismatch=True) == TEXT
+
+
+def test_v3_archive_without_stack_text_still_decodes(codec, blob):
+    """v6 = v3 + the stack string: dropping the string and the version back to 3 gives a valid v3."""
+    from llm_compressor.v2 import container as C
+    from llm_compressor.v2.codec import StackMismatchError, read_header
+    h, _ = read_header(blob)
+    st = h["stack"].encode()
+    i = blob.index(st)
+    n = len(st)
+    lenbytes = 1 if n < 128 else 2
+    v3 = bytearray(blob[:i - lenbytes] + blob[i + n:])
+    v3[2] = C.VERSION
+    h3, _ = read_header(bytes(v3))
+    assert h3["version"] == 3 and h3["stack"] is None and h3["stack_hash"] == h["stack_hash"]
+    assert codec.decompress(bytes(v3)) == TEXT
+    j = bytes(v3).index(h["stack_hash"].to_bytes(4, "little"))
+    v3[j] ^= 0xFF
+    with pytest.raises(StackMismatchError, match="records only the crc"):
+        codec.decompress(bytes(v3))
 
 
 def test_verify_falls_back_to_zstd(codec, monkeypatch):

@@ -4,15 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llm-hybrid-compressor"
-version = "0.2.0"
+version = "0.3.0"
 description = "Lossless text compression with a language model (Hybrid-LLM v2: hzip)"
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [{ name = "Marcus Armstrong" }]
 license = "MIT"
 license-files = ["LICENSE"]
-# Archives decode only on the software stack that made them (recorded as a hash in each archive).
-# Pin these in deployment; bench/requirements.txt has the tested set.
+# Portable archives (the default) decode on any stack. bf16-preset archives decode only on the stack
+# that made them (recorded in each archive): pin these if you use them; bench/requirements.txt.
 dependencies = [
     "torch>=2.6",
     "transformers>=5.0",

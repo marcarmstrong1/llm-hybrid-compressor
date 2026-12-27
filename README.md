@@ -4,31 +4,34 @@
 [![IntelliSys 2026](https://img.shields.io/badge/IntelliSys-2026-blue.svg)](https://arxiv.org/abs/2603.25526)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![tests](https://github.com/marcarmstrong1/llm-hybrid-compressor/actions/workflows/tests.yml/badge.svg)](https://github.com/marcarmstrong1/llm-hybrid-compressor/actions/workflows/tests.yml)
 
 ```console
 $ hzip compress arxiv_2026_12.txt
-hzip: 1,383,147 -> 160,861 bytes (0.930 bits/byte, 8.60x) in 17.2s (80.2 KB/s) -> arxiv_2026_12.txt.hz
+hzip: 1,383,147 -> 160,821 bytes (0.930 bits/byte, 8.60x) in 25.2s (54.8 KB/s) -> arxiv_2026_12.txt.hz
+$ hzip decompress arxiv_2026_12.txt.hz     # on any GPU or CPU: the same bytes back
 ```
 
 That file is 1.38 MB of arXiv abstracts written in December 2026, after every model here was trained,
 so none of them can have memorized it. zstd -19 shrinks it 3.3x, and xz and brotli do about the same.
-**hzip shrinks it 8.6x, and every byte comes back exactly as it was.**
+**hzip shrinks it 8.6x, and every byte comes back exactly as it was, on any machine.**
 
 - **Much smaller.** 0.80–0.99 bits per byte on unseen English text, against 2.3–2.4 for zstd, xz and
   brotli. It is also denser than the other neural compressors we could run on the same files
   ([comparison](#how-it-compares)).
-- **Fast enough to use.** 80–140 KB/s on one GPU, in both directions: 450–750x faster than the
+- **Fast enough to use.** 50–140 KB/s on one GPU, in both directions: 250–750x faster than the
   research version in our paper, and it compresses slightly better.
 - **Never silently wrong.** Every segment carries a free integrity check, plus CRCs per run and per
   file. If something can't be decoded exactly, you get an error, never different bytes.
-- **Archives that decode anywhere** (new: `-p portable`). An all-integer model gives the same
-  probabilities bit for bit on any GPU or CPU, so an archive made on one machine decodes on another.
+- **Archives that decode anywhere** (the default). An all-integer model gives the same probabilities
+  bit for bit on any GPU or CPU, so an archive made on one machine decodes on another: tested across
+  A100, L4, T4, RTX 6000 Ada and x86 CPUs, and different PyTorch, CUDA and Triton versions.
 - **Safe on any input.** Binary, logs and noise are detected and handed to zstd, so the output is never
   much bigger than zstd's.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/frontier-dark.svg">
-  <img alt="Bits per byte vs throughput on unseen December 2026 arXiv text: hzip presets sit at 0.80–0.99 bits per byte between 7 and 139 KB/s, with the portable integer preset at 0.93 and 51 KB/s; ts_zip at 1.19 and 604 KB/s; the paper's v1 at 0.97 and 0.19 KB/s; brotli, xz and zstd at 2.34–2.42." src="docs/frontier-light.svg">
+  <img alt="Bits per byte vs throughput on unseen December 2026 arXiv text: hzip presets sit at 0.80–0.99 bits per byte between 7 and 139 KB/s, with the portable integer presets at 0.93 and 51 KB/s and at 0.99 and 100 KB/s; ts_zip at 1.19 and 604 KB/s; the paper's v1 at 0.97 and 0.19 KB/s; brotli, xz and zstd at 2.34–2.42." src="docs/frontier-light.svg">
 </picture>
 
 ## Install
@@ -37,16 +40,21 @@ so none of them can have memorized it. zstd -19 shrinks it 3.3x, and xz and brot
 pip install git+https://github.com/marcarmstrong1/llm-hybrid-compressor
 ```
 
-You need Python 3.10+ and PyTorch. The default presets need an NVIDIA GPU; `portable` also runs on a
-CPU. Models download from the Hugging Face Hub on first use. The Llama models need their license
-accepted on the Hub and `huggingface-cli login`; Qwen needs neither.
+You need Python 3.10+ and PyTorch. For useful speed you need an NVIDIA GPU (a T4 or newer); the
+portable presets also run on a CPU, slowly. Models download from the Hugging Face Hub on first use
+(1–16 GB, cached).
+
+The default model, Llama-3.2-1B, is gated: accept its license once at
+[huggingface.co/meta-llama/Llama-3.2-1B](https://huggingface.co/meta-llama/Llama-3.2-1B) and run
+`hf auth login`. To skip that, use `-p portable-fast` (Qwen2.5-0.5B: no login, 2x faster, ~7% larger
+output). If a download is refused, hzip says which of these applies.
 
 ## Use it
 
 ```bash
-hzip compress notes.txt                  # -> notes.txt.hz
+hzip compress notes.txt                  # -> notes.txt.hz (portable: decodes anywhere)
 hzip decompress notes.txt.hz             # -> notes.txt, byte for byte
-hzip compress -p fast server.log         # pick a preset
+hzip compress -p portable-fast log.txt   # pick a preset (hzip presets lists them)
 tar c docs/ | hzip compress - > docs.tar.hz
 ```
 
@@ -54,7 +62,7 @@ tar c docs/ | hzip compress - > docs.tar.hz
 import hzip
 
 data = open("book.txt", "rb").read()
-blob = hzip.compress(data, preset="balanced")
+blob = hzip.compress(data)              # default preset: "portable"
 assert hzip.decompress(blob) == data    # the archive records its settings; no options needed
 ```
 
@@ -62,15 +70,18 @@ assert hzip.decompress(blob) == data    # the archive records its settings; no o
 
 | preset | model | GPU memory | unseen arXiv text | speed (one RTX 6000 Ada) | decodes on |
 |---|---|---:|---:|---:|---|
+| `portable` (default) | Llama-3.2-1B, integer | ~16 GB | 0.93 bits/byte | ~55 KB/s | **any GPU or CPU** |
+| `portable-fast` | Qwen2.5-0.5B, integer | ~7 GB | 0.99 bits/byte | ~100 KB/s | **any GPU or CPU** |
 | `fast` | Qwen2.5-0.5B | ~5 GB | 0.99 bits/byte | ~140 KB/s | same GPU model and software stack |
-| `balanced` (default) | Llama-3.2-1B | ~12 GB | 0.93 bits/byte | ~85 KB/s | same GPU model and software stack |
+| `balanced` | Llama-3.2-1B | ~12 GB | 0.93 bits/byte | ~85 KB/s | same GPU model and software stack |
 | `max` | Llama-3.1-8B | ~31 GB | 0.80 bits/byte | ~7 KB/s | same GPU model and software stack |
-| `portable` | Llama-3.2-1B, integer | ~16 GB | 0.93 bits/byte | ~50 KB/s | **any GPU or CPU** |
 
-- **Text you'll read back on the same setup** (logs, corpora, backups): `balanced`.
-- **Archives that must outlive the machine, or that you share**: `portable`. It compresses as well as
-  `balanced`.
-- **The smallest possible output**, whatever the speed: `max`.
+- **Almost always: a portable preset.** Its archives decode on any machine, now and after you upgrade.
+  `portable` gives the best density; `portable-fast` is 2x faster, fits a smaller GPU and needs no Hub
+  login.
+- **Scratch data you'll read back on the same machine and software:** `fast` or `balanced` are faster.
+  Their archives record the exact software stack that made them, and another stack refuses them.
+- **The smallest possible output**, whatever the speed: `max` (same stack only).
 
 Speeds are for large inputs. A file of a few KB can't fill the batch and runs slower. On a CPU,
 `portable` works but is slow (tens to hundreds of bytes per second on a many-core x86 server): fine for reading an archive back, not for compressing
@@ -87,7 +98,8 @@ Bits per byte, lower is better. Everything was measured on one RTX 6000 Ada with
 |---|---:|---:|---:|
 | **hzip `max`** | **0.744** | **0.800** | 7 KB/s |
 | **hzip `balanced`** | 0.819 | 0.930 | 81 KB/s |
-| **hzip `portable`** | 0.829 | 0.930 | 51 KB/s |
+| **hzip `portable`** (default) | 0.829 | 0.930 | 51 KB/s |
+| **hzip `portable-fast`** | 0.952 | 0.994 | 100 KB/s |
 | **hzip `fast`** | 0.943 | 0.994 | 139 KB/s |
 | Yan et al. 2026 (Qwen2.5-0.5B, 4 sink tokens) | – | 1.002 | 42 KB/s |
 | ts_zip (Bellard, RWKV-169M) | 0.938 | 1.185 | 604 KB/s |
@@ -128,11 +140,12 @@ compression breaks.
 
 The `fast`, `balanced` and `max` presets use bf16 GPU kernels. Floating-point results depend on the
 order of operations, and that order changes with the GPU model and the CUDA, PyTorch and Triton
-versions. Those archives therefore record a hash of the software stack, and a machine with a different
-stack refuses them with a clear message (`hzip info --check-stack` tells you in advance).
+versions. Those archives therefore record the software stack that made them (library versions and GPU
+model), and a machine with a different stack refuses them with a message naming the stack to install
+(`hzip info --check-stack` tells you in advance).
 
-`portable` removes that limit. Its model runs **entirely in integer arithmetic**, which is exact on
-every device:
+The portable presets remove that limit, which is why they are the default. Their model runs
+**entirely in integer arithmetic**, which is exact on every device:
 
 - 16-bit weights and activations are split into int8 limbs, so they run on int8 tensor cores.
   RMSNorm, RoPE, softmax and SiLU use integer math and fixed tables, and the model ends in an integer
@@ -142,8 +155,9 @@ every device:
   spec.
 - It compresses **as well as the bf16 model**. On 300 KB of unseen arXiv, Llama-3.2-1B gives 0.9120
   bits/byte in both; Qwen2.5-0.5B gives 0.9686 vs 0.9687.
-- Ampere and newer GPUs use fused Triton kernels. Everything else (older GPUs, CPUs) uses a plain
-  PyTorch path that gives the same bits.
+- Three code paths give the same bits: Ampere and newer GPUs use fused Triton kernels with int8
+  tensor-core matmuls; Turing GPUs (T4) use Triton kernels without them (6.7x faster than the T4's
+  CPU); CPUs use plain PyTorch.
 
 Tested so far, all bit-exact:
 
@@ -155,7 +169,7 @@ Tested so far, all bit-exact:
 | x86 CPU (this repo's fixtures) | **T4 (sm75)** on the plain PyTorch path, and Colab's x86 CPU | torch 2.14, CUDA 13.0, Python 3.13 |
 | x86 CPU (this repo's fixtures) | **T4 (sm75)** with its own Triton kernels (6.7× faster than its CPU), and Colab's x86 CPU | torch 2.14, CUDA 13.0, Triton 3.8, Python 3.13 |
 
-Different GPU architectures, both code paths, different torch, CUDA and Triton versions, and a
+Different GPU architectures, all three code paths, different torch, CUDA and Triton versions, and a
 different Python all produced the same archives byte for byte (logs: [A100](bench/portability/colab_a100_2026-12-26.json),
 [L4](bench/portability/colab_l4_2026-12-26.json), T4: [PyTorch path](bench/portability/colab_t4_2026-12-26.json), [Triton kernels](bench/portability/colab_t4_level1_2026-12-27.json)).
 [`bench/colab_portable.ipynb`](bench/colab_portable.ipynb) runs the check on any machine; results from
@@ -165,7 +179,7 @@ Design notes: [`docs/PORTABILITY.md`](docs/PORTABILITY.md).
 ## Command line
 
 ```bash
-hzip compress FILE [-o OUT] [-p fast|balanced|max|portable] [--verify] [-f]   # FILE "-" reads stdin
+hzip compress FILE [-o OUT] [-p PRESET] [--verify] [-f]                       # FILE "-" reads stdin
 hzip decompress FILE.hz [-o OUT] [--allow-stack-mismatch]
 hzip info FILE.hz [--check-stack]
 hzip bench FILE [-p PRESET]                                                    # speed + size, in memory
@@ -175,8 +189,9 @@ hzip presets
 - `--verify` decodes everything while compressing (2x slower) and stores anything that doesn't
   reproduce with zstd instead.
 - Large inputs are processed in independent 16 MB frames, so memory stays bounded.
-- hzip uses a GPU only if it is idle. With no idle GPU, the bf16 presets exit with code 2 and
-  `portable` falls back to the CPU. On a dedicated machine, set `HZIP_IGNORE_GPU_GUARD=1`.
+- hzip uses a GPU only if it is idle. With no idle GPU, the portable presets fall back to the CPU
+  (same archive, much slower; hzip says so) and the bf16 presets exit with code 2. On a dedicated
+  machine, set `HZIP_IGNORE_GPU_GUARD=1`.
 
 ## How it works
 
@@ -201,18 +216,28 @@ Profiling, ablations and every measurement are in [`tasks.md`](tasks.md) and `be
 
 ## Limitations
 
-- **Practical speed needs a GPU.** The CPU path is there for portable decoding, not bulk work.
+- **Practical speed needs a GPU.** On a CPU, hzip runs at roughly 100–200 bytes/s: fine for small
+  files and for reading an archive back, not for bulk work. Even on a GPU, 1 GB takes 2–5 hours.
+- **Slow start.** Loading the portable model takes ~40 s per run (the integer model is derived from
+  the checkpoint each time), so many tiny files are best packed with `tar` first.
 - **Built for text.** The gains come from English-like text and code; binary data goes to zstd.
-- **The bf16 presets are tied to their software stack.** Pin your dependencies, or use `portable`.
-- **Models are large downloads** (1–16 GB), fetched once and cached.
+- **The bf16 presets are tied to their software stack.** Their archives record it; pin your
+  dependencies, or use a portable preset.
+- **Archives need the model.** Decoding downloads the exact checkpoint revision recorded in the
+  archive from the Hugging Face Hub. For long-term storage, keep a copy of the model files
+  (`~/.cache/huggingface`) next to your archives.
 - **Young format.** The container is versioned and old versions stay readable, but this is research
   software: keep the originals of anything irreplaceable until you've verified the archive.
 
 ## Roadmap
 
-- Validate portable mode on more GPUs (in progress) and tune its kernels.
-- A sliding context window across segment boundaries (about 1% denser on long files).
+- Faster portable engine: a cached integer model (instant start), a faster LM head, cheaper
+  context carry.
+- Context carry across segments by default (built and opt-in: `carry=128` gives 1.7% smaller output
+  on large files, currently at 15% of the speed).
 - Llama-3.1-8B in the portable engine.
+- Portable validation on more hardware (H100, Arm, Apple): run
+  [`bench/colab_portable.ipynb`](bench/colab_portable.ipynb) and open an issue with the result.
 - A PyPI release.
 
 ---

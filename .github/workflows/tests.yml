@@ -1,0 +1,46 @@
+name: tests
+
+# CPU only: framing, rANS, container, the integer model and portable round trips (GPU tests are
+# skipped without RUN_GPU=1). The portable codec tests are the slow part, so they get their own job.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        part:
+          - name: core
+            args: tests/ --ignore=tests/test_portable_codec.py
+          - name: portable-codec
+            args: tests/test_portable_codec.py
+    name: ${{ matrix.part.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install (CPU torch)
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -e ".[test]"
+      - name: Cache Hugging Face models
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-${{ hashFiles('tests/*.py') }}
+          restore-keys: hf-
+      - name: Test
+        run: python -m pytest -q ${{ matrix.part.args }}

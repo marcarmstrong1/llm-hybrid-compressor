@@ -21,12 +21,14 @@ model, keeping BPC on *unseen* text close to the paper. See `tasks.md`.
 
 - `hzip/`: **the user-facing package**: API (`hzip.compress/decompress`), presets, `.hz` stream
   frames (`stream.py`), CLI (`cli.py`, console script `hzip`) and the idle-GPU guard (`gpu.py`; `bench/gpu.py`
-  is a shim). Packaging is `pyproject.toml`.
+  is a shim). Packaging is `pyproject.toml`. Default preset: `portable` (`portable-fast` = Qwen, no Hub
+  login). `ModelAccessError` turns gated/uncached-model failures into instructions. CI: CPU tests in
+  `.github/workflows/tests.yml`.
 - `llm_compressor/v2/`: **the new codec**. `codec.py` (`HybridV2`, bytes to bytes), `engine.py`
   (`LockstepLM`, the batched lockstep model runner with eager/graph/inductor modes and optional
   `attn_bucket` attention-length bucketing), `fused.py` (Triton logits → rANS lookup kernel,
-  `cdf="triton"`), `rans.py` (interleaved rANS and `logits_to_cdf`), `container.py` (format v3, model
-  registry, Scout). Decode any archive with `codec.decompress(blob)`, which configures itself from
+  `cdf="triton"`), `rans.py` (interleaved rANS and `logits_to_cdf`), `container.py` (format v3/v6, model
+  registry, Scout; bf16 archives are written as v6 = v3 + the readable stack description). Decode any archive with `codec.decompress(blob)`, which configures itself from
   the header. Fastest configuration today: `mode="graph", cdf="triton", attn_bucket=128`.
   Use base checkpoints, not instruct (about 10% better BPC). Speed is set by KV-cache size more than by
   parameter count. Current picks: Qwen2.5-0.5B (fastest) and Llama-3.2-1B (balanced), both at B=256;

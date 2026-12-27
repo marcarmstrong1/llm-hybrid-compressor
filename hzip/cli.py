@@ -1,6 +1,6 @@
 """hzip command line.
 
-    hzip compress   FILE [-o OUT] [-p fast|balanced|max] [--verify] [-f]    (FILE "-" = stdin)
+    hzip compress   FILE [-o OUT] [-p PRESET] [--verify] [-f]    (FILE "-" = stdin; hzip presets)
     hzip decompress FILE.hz [-o OUT] [-f] [--allow-stack-mismatch]
     hzip info       FILE.hz [--check-stack]
     hzip bench      FILE [-p PRESET]
@@ -111,10 +111,10 @@ def _describe_blob(blob, check_stack):
     if h.get("portable"):
         parts += [f"portable integer engine, fingerprint {h['fingerprint']:08x}",
                   "verified" if h["flags"] & FLAG_VERIFIED else "not verified"]
-    elif h["version"] >= 3:
+    elif h.get("bf16"):
         parts += [f"engine {h['family']}/{h['cdf']}/bucket{h['attn_bucket']}",
                   "verified" if h["flags"] & FLAG_VERIFIED else "not verified",
-                  f"stack {h['stack_hash']:08x}"]
+                  f"stack {h['stack_hash']:08x}" + (f" ({h['stack']})" if h.get("stack") else "")]
         if check_stack:
             from .gpu import claim_idle_gpu
             claim_idle_gpu()
@@ -170,7 +170,7 @@ def cmd_bench(a):
 
 def cmd_presets(a):
     for name, desc in P.DESCRIPTIONS.items():
-        print(f"{name:9s} {desc}{'  (default)' if name == P.DEFAULT else ''}")
+        print(f"{name:13s} {desc}{'  (default)' if name == P.DEFAULT else ''}")
     return 0
 
 

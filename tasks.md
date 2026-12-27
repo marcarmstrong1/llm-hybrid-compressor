@@ -397,6 +397,24 @@ Scope follows the 2026-12-25 decision (same-machine first). Cross-hardware deter
 
 ---
 
+## Release 0.3.0 hardening (2026-12-27)
+
+Asked: is the repo ready to show? Gaps found and fixed:
+
+- [x] **Default preset `portable`** (was `balanced`, whose archives decode only on the same GPU model and
+      software versions). Same density as balanced; ~55 KB/s instead of ~85.
+- [x] **Container v6** for the bf16 presets: v3 + the readable stack description, so a
+      `StackMismatchError` names the versions to install (v3 recorded only a crc32). v3 still read.
+- [x] **`ModelAccessError`**: a gated (Llama) or uncached model gives instructions (accept the license,
+      `hf auth login`, or `-p portable-fast`) instead of a transformers traceback.
+- [x] **Preset `portable-fast`** (Qwen2.5-0.5B integer, no Hub login). Measured, one RTX 6000 Ada: arXiv
+      Dec-2026 0.994 bits/byte, 100 / 105 KB/s, 7.0 GB peak; news_2025 0.952.
+- [x] CPU CI (`.github/workflows/tests.yml`, two parallel jobs); version 0.3.0; README updated
+      (default, presets, install/login, limitations incl. model hosting and the ~40 s load, roadmap).
+- [ ] **Slow start**: the portable model takes ~39 s to load per run (integer model derived from the
+      checkpoint every time). Cache the derived integer weights on disk (keyed by the fingerprint).
+- [ ] PyPI release.
+
 ## Decisions (2026-12-25)
 1. **Same machine only** for now: encode and decode on the same GPU and software stack. Cross-hardware
    portability (Phase 4) is deferred.

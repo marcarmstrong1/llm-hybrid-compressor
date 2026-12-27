@@ -28,6 +28,11 @@ then laid out stream-major (``segment_waves``): lane j codes consecutive segment
 and from the second wave on each lane first runs the last C tokens of its earlier segments through the
 model as uncoded context. A carry of 0 is written as version 4.
 
+Version 6 is version 3 plus the encoder's software stack in plain text: right after the stack hash, a
+varint length and the utf-8 ``engine.stack_description()`` string (torch, CUDA, cuDNN, transformers,
+Triton versions, GPU name and compute capability). A stack mismatch can then say exactly which stack
+decodes the archive, instead of only that the hash differs. The bf16 engines write v6; v3 is still read.
+
 All LLM runs are tokenized separately, cut into segments of <= seg_len tokens, and the global segment
 list is coded in waves of `batch` segments. The decoder rebuilds the segment layout from the run token
 counts and (batch, seg_len), so the only per-wave cost is one varint.
@@ -55,6 +60,7 @@ MAGIC = b"HZ"
 VERSION = 3
 PORTABLE_VERSION = 4
 CARRY_VERSION = 5   # portable + context carry
+STACK_TEXT_VERSION = 6   # v3 + readable stack description
 RAW, ZSTD, LLM = 0, 1, 2
 
 

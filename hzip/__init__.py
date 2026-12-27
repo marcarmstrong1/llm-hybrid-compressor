@@ -1,14 +1,16 @@
 """hzip: lossless compression with a language model (Hybrid-LLM v2).
 
     import hzip
-    blob = hzip.compress(data, preset="balanced")   # bytes -> .hz bytes
+    blob = hzip.compress(data)                      # default preset "portable"; bytes -> .hz bytes
     assert hzip.decompress(blob) == data            # configures itself from the archive
 
     hzip.compress_file("in.txt", "in.txt.hz"); hzip.decompress_file("in.txt.hz", "out.txt")
 
-Archives decode on the machine and software stack that made them (GPU model, torch, CUDA,
-transformers, triton). A mismatch is reported (StackMismatchError) and any divergence is detected
-(IntegrityError); wrong bytes are never returned. GPUs are used only when idle (see hzip.gpu).
+Portable archives (presets "portable", "portable-fast") decode bit-exactly on any CPU or GPU. The
+bf16 presets ("fast", "balanced", "max") decode on the stack that made them (GPU model, torch, CUDA,
+transformers, triton; recorded in the archive). A mismatch is reported (StackMismatchError) and any
+divergence is detected (IntegrityError); wrong bytes are never returned. GPUs are used only when idle
+(see hzip.gpu).
 """
 import io
 import os
@@ -16,8 +18,9 @@ import os
 from . import stream
 from .presets import DEFAULT, PRESETS
 
-__version__ = "0.2.0"
-__all__ = ["compress", "decompress", "compress_file", "decompress_file", "PRESETS", "get_codec"]
+__version__ = "0.3.0"
+__all__ = ["compress", "decompress", "compress_file", "decompress_file", "PRESETS", "get_codec",
+           "ModelAccessError"]
 
 _CODECS = {}
 _DECODE_OVERRIDES = {}  # e.g. {"device": "cpu"} to force CPU decoding of portable archives (tests, CLI)
@@ -39,6 +42,32 @@ def _decode_key(cfg):
             cfg.get("attn_bucket", 0))
 
 
+class ModelAccessError(RuntimeError):
+    """The model could not be downloaded: gated on the Hub (license not accepted / not logged in) or
+    missing from the local cache while offline."""
+
+
+def _model_access_error(e, model_id):
+    """A ModelAccessError with instructions if `e` is a gated-repo or offline-cache failure, else None."""
+    chain, x = [], e
+    while x is not None and len(chain) < 8:
+        chain.append(x)
+        x = x.__cause__ or x.__context__
+    names = {type(x).__name__ for x in chain}
+    text = " ".join(str(x) for x in chain).lower()
+    hub = f"https://huggingface.co/{model_id}"
+    if "GatedRepoError" in names or "gated repo" in text or "401 client error" in text:
+        return ModelAccessError(
+            f"{model_id} is a gated model. To use it once: open {hub}, accept the license, then run "
+            "`hf auth login` (or set HF_TOKEN). Or pick a preset that needs no login: "
+            "`-p portable-fast` (Qwen2.5-0.5B, any CPU or GPU) or `-p fast`.")
+    if "LocalEntryNotFoundError" in names or ("offline" in text and "cache" in text):
+        return ModelAccessError(
+            f"{model_id} is not in the local Hugging Face cache and could not be downloaded (no connection, "
+            "or HF_HUB_OFFLINE=1 is set). Run once with a connection to cache it.")
+    return None
+
+
 def get_codec(preset=DEFAULT, **overrides):
     """A cached HybridV2 for a preset (plus overrides). Claims an idle GPU on first use.
 
@@ -56,7 +85,9 @@ def get_codec(preset=DEFAULT, **overrides):
             if not cfg.get("portable"):
                 raise
             import sys
-            print("hzip: no idle GPU; running the portable engine on the CPU (slow)", file=sys.stderr)
+            print("hzip: no idle GPU; running the portable engine on the CPU. Same archive bytes, but slow "
+                  "(roughly 100-200 bytes/s): fine for small files and for reading archives back.",
+                  file=sys.stderr)
             cfg["device"] = "cpu"
             _CPU_FALLBACK.append(True)
     key = _decode_key(cfg)
@@ -65,7 +96,13 @@ def get_codec(preset=DEFAULT, **overrides):
         from transformers.utils import logging as hf_logging
         hf_logging.disable_progress_bar()
         from llm_compressor.v2.codec import HybridV2
-        _CODECS[key] = HybridV2(**{k: v for k, v in cfg.items() if k != "verify"})
+        try:
+            _CODECS[key] = HybridV2(**{k: v for k, v in cfg.items() if k != "verify"})
+        except Exception as e:
+            err = _model_access_error(e, cfg["model_id"])
+            if err is None:
+                raise
+            raise err from e
     codec = _CODECS[key]
     for k in ("max_seg_len", "seg_len"):
         if k in cfg:
