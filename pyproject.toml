@@ -16,6 +16,7 @@ license-files = ["LICENSE"]
 dependencies = [
     "torch>=2.6",
     "transformers>=5.0",
+    "accelerate",   # transformers needs it for device_map=...
     "triton>=3.2; platform_system == 'Linux'",
     "numpy",
     "zstd",

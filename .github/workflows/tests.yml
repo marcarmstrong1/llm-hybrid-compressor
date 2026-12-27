@@ -43,4 +43,6 @@ jobs:
           key: hf-${{ hashFiles('tests/*.py') }}
           restore-keys: hf-
       - name: Test
+        env:
+          HF_HUB_OFFLINE: "0"   # some test modules default to offline (models cached locally)
         run: python -m pytest -q ${{ matrix.part.args }}
