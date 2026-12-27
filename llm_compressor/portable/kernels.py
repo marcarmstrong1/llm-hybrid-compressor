@@ -439,6 +439,84 @@ def freqs_cdf(logits, l2e, clamp, prec):
     return cdf
 
 
+@triton.jit
+def _freqs_lookup_kernel(LG, Q, OSYM, OS, OF, T1, T2, V, sl, l2e, clamp,
+                         PREC: tl.constexpr, BV: tl.constexpr, NB: tl.constexpr, DECODE: tl.constexpr):
+    """One row of ``freqs_cdf`` without writing the CDF: the coder needs one (symbol, start, freq) per
+    lane. Encode (DECODE=0): Q is the symbol. Decode: Q is the rANS slot, and the symbol is the one
+    whose [start, start + freq) holds it (= searchsorted(cdf, slot, right=True) - 1). Same integer
+    frequencies as _freqs_cdf_kernel; the CDF is only summed per BV-block and scanned in one block."""
+    row = tl.program_id(0)
+    NEG = -(1 << 62)
+    best = tl.full((BV,), NEG, tl.int64)
+    for v0 in range(0, V, BV):
+        v = v0 + tl.arange(0, BV)
+        best = tl.maximum(best, tl.load(LG + row * sl + v, mask=v < V, other=NEG))
+    mx = tl.max(best, axis=0)
+    l2e64 = tl.full((), l2e, tl.int64)
+    ssum = tl.zeros((BV,), tl.int64)
+    emx = tl.zeros((BV,), tl.int64)
+    for v0 in range(0, V, BV):
+        v = v0 + tl.arange(0, BV)
+        x = tl.load(LG + row * sl + v, mask=v < V, other=mx)
+        e = tl.where(v < V, _exp2_neg((tl.maximum(x - mx, -clamp) * l2e64 + (1 << 29)) >> 30, T1, T2), 0)
+        ssum += e
+        emx = tl.maximum(emx, e)
+    S = tl.sum(ssum, axis=0)
+    emax = tl.max(emx, axis=0)
+    TOT: tl.constexpr = (1 << PREC)
+    tot = TOT - V
+    # block sums of the frequencies (before the remainder), and the first index of max e
+    bidx = tl.arange(0, NB)
+    bsum = tl.zeros((NB,), tl.int64)
+    first = tl.full((BV,), 1 << 40, tl.int64)
+    for v0 in range(0, V, BV):
+        v = v0 + tl.arange(0, BV)
+        x = tl.load(LG + row * sl + v, mask=v < V, other=mx)
+        e = _exp2_neg((tl.maximum(x - mx, -clamp) * l2e64 + (1 << 29)) >> 30, T1, T2)
+        f = tl.where(v < V, 1 + (e * tot) // S, 0)
+        bsum = tl.where(bidx == v0 // BV, tl.sum(f, axis=0), bsum)
+        first = tl.minimum(first, tl.where((v < V) & (e == emax), v.to(tl.int64), 1 << 40))
+    am = tl.min(first, axis=0)
+    rem = TOT - tl.sum(bsum, axis=0)
+    bsum = bsum + tl.where(bidx == am // BV, rem, 0)
+    cum = tl.cumsum(bsum, axis=0)                        # inclusive; padded blocks stay at TOT
+    q = tl.load(Q + row)
+    if DECODE:
+        blk = tl.sum((cum <= q).to(tl.int64), axis=0)    # block holding the slot (q < TOT)
+    else:
+        blk = q // BV
+    base = tl.sum(tl.where(bidx == blk, cum - bsum, 0), axis=0)
+    v = blk * BV + tl.arange(0, BV)
+    x = tl.load(LG + row * sl + v, mask=v < V, other=mx)
+    e = _exp2_neg((tl.maximum(x - mx, -clamp) * l2e64 + (1 << 29)) >> 30, T1, T2)
+    f = tl.where(v < V, 1 + (e * tot) // S, 0) + tl.where(v == am, rem, 0)
+    c = tl.cumsum(f, axis=0) + base                      # c[j] = CDF[v_j + 1]
+    if DECODE:
+        sym = blk * BV + tl.sum(((c <= q) & (v < V)).to(tl.int64), axis=0)
+    else:
+        sym = q
+    fs = tl.sum(tl.where(v == sym, f, 0), axis=0)
+    st = tl.sum(tl.where(v == sym, c, 0), axis=0) - fs
+    tl.store(OSYM + row, sym)
+    tl.store(OS + row, st)
+    tl.store(OF + row, fs)
+
+
+def freqs_lookup(logits, q, l2e, clamp, prec, decode):
+    """logits (B, V) int64, q (B,) int64 (symbols, or rANS slots if decode) -> (sym, start, freq), each
+    (B,) int64, equal to reading the CDF of ``freqs_cdf`` (gather, or searchsorted for decode)."""
+    B, V = logits.shape
+    logits = logits.contiguous()
+    BV = 1024
+    out = torch.empty((3, B), dtype=torch.int64, device=logits.device)
+    t1, t2 = I.exp_tables_on(logits.device)
+    _freqs_lookup_kernel[(B,)](logits, q.contiguous(), out[0], out[1], out[2], t1, t2, V, logits.stride(0),
+                               l2e, clamp, PREC=prec, BV=BV, NB=triton.next_power_of_2(triton.cdiv(V, BV)),
+                               DECODE=bool(decode), num_warps=8)
+    return out[0], out[1], out[2]
+
+
 # ---------------------------------------------------------------------------------------------
 # fused elementwise kernels for the decode step (each equal to its IntLM / intops reference)
 

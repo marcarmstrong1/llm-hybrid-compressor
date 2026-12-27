@@ -18,7 +18,7 @@ import os
 from . import stream
 from .presets import DEFAULT, PRESETS
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 __all__ = ["compress", "decompress", "compress_file", "decompress_file", "PRESETS", "get_codec",
            "ModelAccessError"]
 

@@ -148,3 +148,50 @@ def test_kernel_level1_graph_engine_matches_reference_and_cpu(setup):
     if g2.lm.kernel_level == 2:
         w2, _ = g2.encode_wave(segs, 64)
         assert np.array_equal(np.asarray(w2), np.asarray(words))
+
+
+def _derived(monkeypatch, tmp_path, **env):
+    from transformers import AutoConfig
+    from llm_compressor.portable import model as M
+    monkeypatch.setenv("HZIP_CACHE_DIR", str(tmp_path))
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    cfg = AutoConfig.from_pretrained(MODEL)
+    return M.derived_tensors(MODEL, cfg, 16, M.resolve_revision(MODEL), 300)
+
+
+def _same(a, b):
+    import torch
+    return set(a) == set(b) and all(a[k].dtype == b[k].dtype and torch.equal(a[k], b[k]) for k in a)
+
+
+def test_model_cache_is_exact_and_self_checking(setup, monkeypatch, tmp_path, capsys):
+    """The cached integer tensors equal a fresh derivation; a corrupted cache file is detected by its
+    sha256 and rebuilt, never used (it would make archives no other machine can decode)."""
+    fresh = _derived(monkeypatch, tmp_path / "none", HZIP_NO_CACHE="1")
+    assert not (tmp_path / "none").exists()
+    monkeypatch.delenv("HZIP_NO_CACHE")
+    first = _derived(monkeypatch, tmp_path)           # derives and writes the cache
+    (path,) = tmp_path.glob("*.safetensors")
+    again = _derived(monkeypatch, tmp_path)           # loads it
+    assert _same(fresh, first) and _same(fresh, again)
+    raw = bytearray(path.read_bytes())
+    raw[-1000] ^= 0x01                                # one bit inside the tensor data
+    path.write_bytes(bytes(raw))
+    capsys.readouterr()
+    healed = _derived(monkeypatch, tmp_path)
+    assert "rebuilding" in capsys.readouterr().err and _same(fresh, healed)
+    assert path.read_bytes() != bytes(raw)            # rewritten
+
+
+def test_model_cache_rope_rows_slice_exactly(setup, monkeypatch, tmp_path):
+    from transformers import AutoConfig
+    from llm_compressor.portable import model as M
+    import torch
+    monkeypatch.setenv("HZIP_CACHE_DIR", str(tmp_path))
+    cfg = AutoConfig.from_pretrained(MODEL)
+    rev = M.resolve_revision(MODEL)
+    long = M.derived_tensors(MODEL, cfg, 16, rev, 300)
+    d = cfg.hidden_size // cfg.num_attention_heads
+    cos, sin = M.rope_tables(cfg, d, 300)
+    assert torch.equal(long["rope.cos"], cos) and torch.equal(long["rope.sin"], sin)

@@ -42,7 +42,9 @@ model, keeping BPC on *unseen* text close to the paper. See `tasks.md`.
   kernels, each bit-exact against its torch reference. `model.kernel_level`: 2 = all fused kernels
   (sm80+), 1 = Triton without `tl.dot` plus `_int_mm` GEMMs (sm75, T4), 0 = torch reference (CPU).
   Opt-in `carry=C` writes container v5 (stream-major waves, C uncoded context tokens per lane from
-  wave 1 on). Never introduce a float op whose rounding matters there.
+  wave 1 on). The derived integer tensors are cached in `~/.cache/hzip` (`model.derived_tensors`,
+  sha256-checked; key includes a hash of the derivation code). The GPU coder path uses
+  `kernels.freqs_lookup` (no CDF materialized); `freqs_cdf`/`step_cdf` remain as the reference. Never introduce a float op whose rounding matters there.
   Every change must keep `tests/test_portable.py`, `tests/test_intops.py` and
   `tests/test_portable_codec.py` passing (GPU == CPU). Design: `docs/PORTABILITY.md`.
 - `llm_compressor/core.py`: `OptimizedLLMCompressor`. Loads the model, quantizes logits ("grid snap"), and

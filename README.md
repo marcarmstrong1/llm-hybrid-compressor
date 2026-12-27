@@ -37,7 +37,7 @@ so none of them can have memorized it. zstd -19 shrinks it 3.3x, and xz and brot
 ## Install
 
 ```bash
-pip install git+https://github.com/marcarmstrong1/llm-hybrid-compressor
+pip install git+https://github.com/marcarmstrong1/llm-hybrid-compressor@v0.4.0   # latest release
 ```
 
 You need Python 3.10+ and PyTorch. For useful speed you need an NVIDIA GPU (a T4 or newer); the
@@ -218,8 +218,9 @@ Profiling, ablations and every measurement are in [`tasks.md`](tasks.md) and `be
 
 - **Practical speed needs a GPU.** On a CPU, hzip runs at roughly 100–200 bytes/s: fine for small
   files and for reading an archive back, not for bulk work. Even on a GPU, 1 GB takes 2–5 hours.
-- **Slow start.** Loading the portable model takes ~40 s per run (the integer model is derived from
-  the checkpoint each time), so many tiny files are best packed with `tar` first.
+- **First use of a model is slow.** Building the portable integer model takes ~40 s once; it is then
+  cached in `~/.cache/hzip` (3.3 GB for Llama-3.2-1B, checked by SHA-256 on every load) and later runs
+  start in about a second. `HZIP_CACHE_DIR` moves the cache, `HZIP_NO_CACHE=1` turns it off.
 - **Built for text.** The gains come from English-like text and code; binary data goes to zstd.
 - **The bf16 presets are tied to their software stack.** Their archives record it; pin your
   dependencies, or use a portable preset.
@@ -231,10 +232,11 @@ Profiling, ablations and every measurement are in [`tasks.md`](tasks.md) and `be
 
 ## Roadmap
 
-- Faster portable engine: a cached integer model (instant start), a faster LM head, cheaper
-  context carry.
-- Context carry across segments by default (built and opt-in: `carry=128` gives 1.7% smaller output
-  on large files, currently at 15% of the speed).
+- Faster portable engine: attention's K/V-cache reads now dominate the step (about 8 GB per step at
+  1K tokens of context), so that is the next target.
+- Context carry across segments by default. It is built and opt-in (`hzip.compress(data, carry=128)`:
+  1.7% smaller output on large files); its cost is mostly the shorter segments it needs, 10-25% of the
+  speed depending on how the file splits into waves.
 - Llama-3.1-8B in the portable engine.
 - Portable validation on more hardware (H100, Arm, Apple): run
   [`bench/colab_portable.ipynb`](bench/colab_portable.ipynb) and open an issue with the result.

@@ -39,7 +39,7 @@ class IntLockstep:
         self.spec_string = f"{model_id}|{self.revision}|{self.lm.spec}|{I.spec_hash()}|{self.lm.rope_hash}|{prec}"
         self.fingerprint = zlib.crc32(self.spec_string.encode()) & 0xFFFFFFFF
         self._cache = None
-        self._graph = None
+        self._graphs, self._graph_cache = {}, None
         # check mode asserts on device values, which a graph cannot do; the graph needs the fused kernels
         # (the torch decode path takes the attention length from a host int)
         self.use_graph = not check and self.lm.use_triton
@@ -80,45 +80,80 @@ class IntLockstep:
             self._cache = self._new_cache(seg_len, B)
         # stale entries beyond t are never read (attention reads [:t+1]), so no reset is needed
 
-    def _step_eager(self, inp, pos, t=None):
+    def _logits(self, inp, pos, t=None):
         lm, B = self.lm, inp.shape[0]
         h = lm.emb[inp].long()
         for ly, cache in zip(lm.layers, self._cache):
             h = lm.layer(h, ly, B, 1, pos, cache=cache, t0=t)
-        logits = lm.head_logits(h, B, 1)[:, 0]
-        if self.device.type == "cuda" and lm.use_triton and not lm.check:
-            from .kernels import freqs_cdf
-            from .model import F_H
+        return lm.head_logits(h, B, 1)[:, 0]
+
+    @property
+    def _fused_tail(self):
+        """Triton logits -> CDF / lookup kernels (any GPU with kernel level >= 1, not in check mode)."""
+        return self.device.type == "cuda" and self.lm.use_triton and not self.lm.check
+
+    def _step_eager(self, inp, pos, t=None, q=None, decode=False):
+        """Full CDF (q None), or the coder's (sym, start, freq) per lane for symbols / slots q."""
+        lm = self.lm
+        logits = self._logits(inp, pos, t)
+        from .model import F_H
+        if self._fused_tail:
+            from .kernels import freqs_cdf, freqs_lookup
+            if q is not None:
+                return torch.stack(freqs_lookup(logits, q, lm.l2e, 32 << F_H, self.prec, decode))
             return freqs_cdf(logits, lm.l2e, 32 << F_H, self.prec)
         f = lm.freqs(logits, self.prec)
-        return torch.nn.functional.pad(f.cumsum(-1), (1, 0))
+        cdf = torch.nn.functional.pad(f.cumsum(-1), (1, 0))
+        if q is None:
+            return cdf
+        sym = torch.searchsorted(cdf, q[:, None], right=True)[:, 0] - 1 if decode else q
+        st = cdf.gather(1, sym[:, None])[:, 0]
+        return torch.stack([sym, st, cdf.gather(1, sym[:, None] + 1)[:, 0] - st])
 
     def step_cdf(self, inp, t):
         """inp: (B,) int64 tokens at position t. Returns the (B, V+1) int64 CDF for position t+1.
         On CUDA the whole step is one captured CUDA graph (one capture serves every t); the returned
         tensor is a static buffer that the next step overwrites."""
+        return self._run("cdf", inp, t)
+
+    def step_lookup(self, inp, t, q, decode):
+        """Like step_cdf, but returns only what the coder reads: a (3, B) int64 tensor of (symbol, start,
+        freq) for the symbols q (encode) or the rANS slots q (decode). On GPUs this never writes the CDF."""
+        return self._run("dec" if decode else "enc", inp, t, q)
+
+    def _run(self, kind, inp, t, q=None):
         if self.device.type != "cuda" or not self.use_graph:
-            return self._step_eager(inp, torch.tensor([t], device=self.device), t)
-        if self._graph is None or self._graph_cache is not self._cache:
-            self._capture()
+            return self._step_eager(inp, torch.tensor([t], device=self.device), t, q, kind == "dec")
+        if self._graph_cache is not self._cache:
+            self._graphs, self._graph_cache = {}, self._cache
+        if kind not in self._graphs:
+            self._capture(kind)
         self._g_inp.copy_(inp)
         self._g_pos.fill_(t)
-        self._graph.replay()
-        return self._g_out
+        if q is not None:
+            self._g_q.copy_(q)
+        g, out = self._graphs[kind]
+        g.replay()
+        return out
 
-    def _capture(self):
-        self._g_inp = torch.full((self.batch,), self.start_id, dtype=torch.int64, device=self.device)
-        self._g_pos = torch.zeros(1, dtype=torch.int64, device=self.device)
+    def _capture(self, kind):
+        if not self._graphs:
+            self._g_inp = torch.full((self.batch,), self.start_id, dtype=torch.int64, device=self.device)
+            self._g_pos = torch.zeros(1, dtype=torch.int64, device=self.device)
+            self._g_q = torch.zeros((self.batch,), dtype=torch.int64, device=self.device)
+            self._pool = torch.cuda.graph_pool_handle()
+        q = None if kind == "cdf" else self._g_q
+        dec = kind == "dec"
         s = torch.cuda.Stream()
         s.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(s):  # warm-up: compiles the Triton kernels, allocates pools
             for _ in range(2):
-                self._step_eager(self._g_inp, self._g_pos)
+                self._step_eager(self._g_inp, self._g_pos, None, q, dec)
         torch.cuda.current_stream().wait_stream(s)
         g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g):
-            self._g_out = self._step_eager(self._g_inp, self._g_pos)
-        self._graph, self._graph_cache = g, self._cache
+        with torch.cuda.graph(g, pool=self._pool):
+            out = self._step_eager(self._g_inp, self._g_pos, None, q, dec)
+        self._graphs[kind] = (g, out)
 
     def _check_kv_range(self):
         if int(self.lm.kv_flag):
@@ -133,6 +168,38 @@ class IntLockstep:
         for j, p in enumerate(prefix or []):
             pre[j] = torch.tensor(p, dtype=torch.int64)
         return pre.to(self.device), C
+
+    PREFILL_TOKENS = 4096   # tokens per prefill chunk (lanes x C): bounds the attention/MLP temporaries
+
+    def _prefill(self, pre, C):
+        """Run the uncoded context: positions 0..C-1 with inputs [start, pre[:, :C-1]], filling the K/V
+        cache. On the CPU this is one batched forward per chunk of lanes (4x faster than C decode steps);
+        on GPUs, C captured decode steps. The cache gets the
+        same integers either way (every op is per lane and per position; tests compare the archives).
+        Every lane runs, unused ones on start tokens, so their cache (which later steps read) is defined
+        by this wave alone, never by an earlier one. Returns the next input, pre[:, C-1]."""
+        lm, dev = self.lm, self.device
+        inp = torch.full((pre.shape[0],), self.start_id, dtype=torch.int64, device=dev)
+        if C == 0:
+            return inp
+        if dev.type == "cuda" and self.use_graph:
+            # On GPUs the captured decode step is ~5x faster than the batched forward (which runs the
+            # unfused integer path): C steps, output unused (the cheap lookup tail, not the CDF).
+            q = torch.zeros_like(inp)
+            for t in range(C):
+                self._run("enc", inp, t, q)
+                inp = pre[:, t]
+            return inp.clone()
+        n = pre.shape[0]
+        x = torch.cat([torch.full((n, 1), self.start_id, dtype=torch.int64, device=dev), pre[:, :C - 1]], 1)
+        pos = torch.arange(C, device=dev)
+        step = max(1, self.PREFILL_TOKENS // C)
+        for b0 in range(0, n, step):
+            b1 = min(n, b0 + step)
+            h = lm.emb[x[b0:b1]].long().reshape((b1 - b0) * C, -1)
+            for ly, cache in zip(lm.layers, self._cache):
+                h = lm.layer(h, ly, b1 - b0, C, pos, cache={k: v[b0:b1] for k, v in cache.items()}, t0=0)
+        return pre[:, C - 1].clone()
 
     @torch.inference_mode()
     def encode_wave(self, segs, seg_len, prefix=None):
@@ -150,17 +217,11 @@ class IntLockstep:
         toks = toks.to(self.device)
         S = torch.empty((T, B), dtype=torch.int64, device=self.device)
         F = torch.empty((T, B), dtype=torch.int64, device=self.device)
-        inp = torch.full((B,), self.start_id, dtype=torch.int64, device=self.device)
         self.lm.kv_flag.zero_()
-        for t in range(C):
-            self.step_cdf(inp, t)
-            inp = pre[:, t]
+        inp = self._prefill(pre, C)
         for t in range(T):
             tgt = toks[:, t]
-            cdf = self.step_cdf(inp, C + t)
-            s = cdf.gather(1, tgt[:, None])[:, 0]
-            S[t] = s
-            F[t] = cdf.gather(1, tgt[:, None] + 1)[:, 0] - s
+            _, S[t], F[t] = self.step_lookup(inp, C + t, tgt, decode=False)
             inp = tgt
         self._check_kv_range()
         lengths = np.array([len(s) for s in segs])
@@ -182,14 +243,13 @@ class IntLockstep:
         active = torch.arange(T, device=self.device)[:, None] < lens[None, :]
         dec = rans.TorchDecoder(words, n, B, self.device, self.prec)
         out = torch.empty((T, B), dtype=torch.int64, device=self.device)
-        inp = torch.full((B,), self.start_id, dtype=torch.int64, device=self.device)
         start = torch.tensor(self.start_id, dtype=torch.int64, device=self.device)
         self.lm.kv_flag.zero_()
-        for t in range(C):
-            self.step_cdf(inp, t)
-            inp = pre[:, t]
+        inp = self._prefill(pre, C)
         for t in range(T):
-            sym = dec.step(self.step_cdf(inp, C + t), active[t])
+            slot = dec.slots()
+            sym, st, fr = self.step_lookup(inp, C + t, slot, decode=True)
+            dec.advance(slot, st, fr, active[t])
             out[t] = sym
             inp = torch.where(active[t], sym, start)
         self._check_kv_range()

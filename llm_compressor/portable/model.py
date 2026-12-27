@@ -200,65 +200,175 @@ def mp_const(x_fn, scale_bits):
 
 
 # ---------------------------------------------------------------------------------------------
+# derived integer tensors, and their on-disk cache
+
+_LAYER_LINEARS = (("q", "self_attn.q_proj"), ("k", "self_attn.k_proj"), ("v", "self_attn.v_proj"),
+                  ("o", "self_attn.o_proj"), ("gate", "mlp.gate_proj"), ("up", "mlp.up_proj"),
+                  ("down", "mlp.down_proj"))
+CACHE_FORMAT = 1
+
+
+def _derive(model_id, cfg, wbits, rope_rows):
+    """Every integer tensor the model needs, computed exactly from the bf16 checkpoint (slow: ~30 s
+    for a 1B model, mostly quant_rows). Names: <linear>.wq/.m/.ke/.b, <norm>.g/.Fg, emb, rope.cos/sin."""
+    from transformers import AutoModelForCausalLM
+    hf = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16, device_map="cpu")
+    sd = dict(hf.state_dict())
+    del hf
+    D = {}
+
+    def lin(key, name, bias=False):
+        wq, m_c, ke = quant_rows(sd[name + ".weight"], wbits)
+        D[key + ".wq"] = wq.to(torch.int8 if wbits <= 8 else torch.int16)
+        D[key + ".m"], D[key + ".ke"] = m_c, ke
+        if bias and (name + ".bias") in sd:
+            D[key + ".b"] = to_fixed(sd[name + ".bias"], F_H)
+
+    def norm(name):
+        g = sd[name + ".weight"]
+        _, ex = torch.frexp(g.double().abs().max())        # max < 2^ex, exactly
+        Fg = 14 - int(ex)                                  # so |g_q| < 2^14
+        D[name + ".g"], D[name + ".Fg"] = to_fixed(g, Fg), torch.tensor(Fg)
+
+    emb = to_fixed(sd["model.embed_tokens.weight"], F_H)
+    if emb.abs().max() < (1 << 31):    # int32 holds it exactly (half the memory); gathers widen to int64
+        emb = emb.to(torch.int32)
+    D["emb"] = emb
+    tied = "lm_head.weight" not in sd or cfg.tie_word_embeddings
+    lin("head", "model.embed_tokens" if tied else "lm_head")
+    qkv_bias = cfg.model_type == "qwen2"
+    for i in range(cfg.num_hidden_layers):
+        p = f"model.layers.{i}."
+        norm(p + "input_layernorm")
+        norm(p + "post_attention_layernorm")
+        for _, n in _LAYER_LINEARS:
+            lin(p + n, p + n, qkv_bias and n.startswith("self_attn.") and not n.endswith("o_proj"))
+    norm("model.norm")
+    d = getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
+    D["rope.cos"], D["rope.sin"] = rope_tables(cfg, d, rope_rows)
+    return {k: v.contiguous() for k, v in D.items()}
+
+
+def _derivation_hash():
+    """Hash of the code that computes the derived tensors: any change to it invalidates the cache."""
+    import inspect
+    src = "".join(inspect.getsource(f) for f in (_derive, quant_rows, to_fixed, _mant_exp, rope_tables,
+                                                 I.div_round, I.round_shift))
+    return hashlib.sha256(f"{CACHE_FORMAT}|{SPEC}|{F_H}|{src}".encode()).hexdigest()[:16]
+
+
+def cache_dir():
+    import os
+    from pathlib import Path
+    if os.environ.get("HZIP_CACHE_DIR"):
+        return Path(os.environ["HZIP_CACHE_DIR"])
+    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "hzip"
+
+
+def _digest(D):
+    """sha256 over the names, dtypes, shapes and bytes of every tensor (hashed in parallel)."""
+    from concurrent.futures import ThreadPoolExecutor
+    names = sorted(D)
+
+    def one(k):
+        t = D[k]
+        h = hashlib.sha256(f"{k}|{t.dtype}|{tuple(t.shape)}".encode())
+        h.update(t.reshape(-1).contiguous().view(torch.uint8).numpy().data if t.numel() else b"")
+        return h.digest()
+    with ThreadPoolExecutor(8) as ex:
+        parts = list(ex.map(one, names))
+    return hashlib.sha256(b"".join(parts)).hexdigest()
+
+
+def derived_tensors(model_id, cfg, wbits, revision, rope_rows):
+    """_derive(), through a cache in cache_dir() (HZIP_NO_CACHE=1 disables it). Entries are keyed by
+    model, Hub revision, weight bits and the derivation code, and carry a sha256 of their contents
+    that is checked on every load: a corrupt cache would make archives other machines cannot decode,
+    so on any mismatch the tensors are derived again. Only snapshots with a known revision are cached."""
+    import os
+    import sys
+    use = os.environ.get("HZIP_NO_CACHE") != "1" and revision not in ("?", "local")
+    if not use:
+        return _derive(model_id, cfg, wbits, rope_rows)
+    from safetensors.torch import load_file, save_file
+    key = hashlib.sha256(f"{model_id}|{revision}|w{wbits}|{_derivation_hash()}".encode()).hexdigest()[:20]
+    path = cache_dir() / f"{model_id.replace('/', '--')}-w{wbits}-{key}.safetensors"
+    D = None
+    if path.exists():
+        try:
+            from safetensors import safe_open
+            with safe_open(str(path), "pt") as f:
+                meta = f.metadata() or {}
+            D = load_file(str(path))
+            if meta.get("sha256") != _digest(D) or int(D["rope.cos"].shape[0]) < rope_rows:
+                D = None     # corrupt, or RoPE rows too short for this max_pos: derive again
+        except Exception:
+            D = None
+        if D is None:
+            print(f"hzip: rebuilding the cached integer model {path.name}", file=sys.stderr)
+    if D is None:
+        D = _derive(model_id, cfg, wbits, max(rope_rows, 4096))   # spare rows: longer max_pos reuses it
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(f".tmp{os.getpid()}")
+            save_file(D, str(tmp), metadata={"sha256": _digest(D), "model": model_id, "revision": revision,
+                                             "spec": f"{SPEC}-w{wbits}"})
+            os.replace(tmp, path)   # atomic: a reader never sees a partial file
+        except OSError as e:     # read-only home, full disk: work without the cache
+            print(f"hzip: could not write the model cache ({e}); continuing without it", file=sys.stderr)
+    # rows are independent (row p = cos/sin(p * f)), so a longer cached table slices exactly
+    D["rope.cos"], D["rope.sin"] = D["rope.cos"][:rope_rows], D["rope.sin"][:rope_rows]
+    return D
+
+
+# ---------------------------------------------------------------------------------------------
 # the model
 
 class IntLM:
     def __init__(self, model_id, wbits=16, device="cpu", backend=None, max_pos=2048, check=False):
-        from transformers import AutoConfig, AutoModelForCausalLM
+        from transformers import AutoConfig
         cfg = AutoConfig.from_pretrained(model_id)
         self.cfg, self.model_id, self.wbits, self.check = cfg, model_id, wbits, check
         self.device = torch.device(device)
         self.backend = backend or ("limb" if self.device.type == "cuda" else "fp64")
         fam = cfg.model_type
         assert fam in ("llama", "qwen2"), f"unsupported family {fam}"
-        hf = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16, device_map="cpu")
-        sd = {k: v for k, v in hf.state_dict().items()}
-        del hf
         self.H = cfg.num_attention_heads
         self.KVH = cfg.num_key_value_heads
         self.d = getattr(cfg, "head_dim", None) or cfg.hidden_size // self.H
         self.L = cfg.num_hidden_layers
+        self.revision = resolve_revision(model_id)
         dev = self.device
+        D = derived_tensors(model_id, cfg, wbits, self.revision, max(max_pos, ROPE_HASH_ROWS))
 
-        def lin(name, bias=False):
-            wq, m_c, ke = quant_rows(sd[name + ".weight"], wbits)
-            W = I.IntWeight(wq, wbits).to(dev)
-            b = to_fixed(sd[name + ".bias"], F_H).to(dev) if bias and (name + ".bias") in sd else None
-            return {"W": W, "m": m_c.to(dev), "ke": ke.to(dev), "b": b}
+        def lin(name):
+            W = I.IntWeight(D[name + ".wq"], wbits).to(dev)
+            b = D.get(name + ".b")
+            return {"W": W, "m": D[name + ".m"].to(dev), "ke": D[name + ".ke"].to(dev),
+                    "b": None if b is None else b.to(dev)}
 
         def norm(name):
-            g = sd[name + ".weight"]
-            _, ex = torch.frexp(g.double().abs().max())        # max < 2^ex, exactly
-            Fg = 14 - int(ex)                                  # so |g_q| < 2^14
-            return to_fixed(g, Fg).to(dev), Fg
+            return D[name + ".g"].to(dev), int(D[name + ".Fg"])
 
-        emb = to_fixed(sd["model.embed_tokens.weight"], F_H)
-        if emb.abs().max() < (1 << 31):    # int32 holds it exactly (half the memory); gathers widen to int64
-            emb = emb.to(torch.int32)
-        self.emb = emb.to(dev)
-        head = "lm_head.weight" if "lm_head.weight" in sd and not cfg.tie_word_embeddings else "model.embed_tokens.weight"
-        self.head = lin(head[:-len(".weight")])
+        self.emb = D["emb"].to(dev)
+        self.head = lin("head")
         self.layers = []
-        qkv_bias = fam == "qwen2"
         for i in range(self.L):
             p = f"model.layers.{i}."
             self.layers.append({
                 "in_norm": norm(p + "input_layernorm"), "post_norm": norm(p + "post_attention_layernorm"),
-                "q": lin(p + "self_attn.q_proj", qkv_bias), "k": lin(p + "self_attn.k_proj", qkv_bias),
-                "v": lin(p + "self_attn.v_proj", qkv_bias), "o": lin(p + "self_attn.o_proj"),
-                "gate": lin(p + "mlp.gate_proj"), "up": lin(p + "mlp.up_proj"), "down": lin(p + "mlp.down_proj"),
+                **{k: lin(p + n) for k, n in _LAYER_LINEARS},
             })
         self.final_norm = norm("model.norm")
         for ly in self.layers:  # merged weights for the fused decode path; the parts become views
             ly["qkv"] = _merge(ly, ("q", "k", "v"), wbits)
             ly["gu"] = _merge(ly, ("gate", "up"), wbits)
-        del sd
-        cos, sin = rope_tables(cfg, self.d, max(max_pos, ROPE_HASH_ROWS))
+        cos, sin = D["rope.cos"], D["rope.sin"]
+        del D
         # the first ROPE_HASH_ROWS rows identify the RoPE formula and scaling (independent of max_pos)
         self.rope_hash = hashlib.sha256(repr((cos[:ROPE_HASH_ROWS].tolist(),
                                               sin[:ROPE_HASH_ROWS].tolist())).encode()).hexdigest()[:16]
         self.cos, self.sin = cos.to(dev), sin.to(dev)
-        self.revision = resolve_revision(model_id)
         self.eps60 = mp_const(lambda mp: mp.mpf(cfg.rms_norm_eps), 60)
         self.cl = mp_const(lambda mp: mp.log(mp.e, 2) / mp.sqrt(self.d), 30)       # log2(e)/sqrt(d), Q.30
         self.l2e = I.log2e_q30()

@@ -411,8 +411,31 @@ Asked: is the repo ready to show? Gaps found and fixed:
       Dec-2026 0.994 bits/byte, 100 / 105 KB/s, 7.0 GB peak; news_2025 0.952.
 - [x] CPU CI (`.github/workflows/tests.yml`, two parallel jobs); version 0.3.0; README updated
       (default, presets, install/login, limitations incl. model hosting and the ~40 s load, roadmap).
-- [ ] **Slow start**: the portable model takes ~39 s to load per run (integer model derived from the
-      checkpoint every time). Cache the derived integer weights on disk (keyed by the fingerprint).
+- [x] **Slow start** fixed (2026-12-27): the derived integer tensors are cached as one safetensors file
+      in `~/.cache/hzip` (`model.derived_tensors`), keyed by model, revision, weight bits and a hash of
+      the derivation code, with a sha256 checked on every load (a corrupt entry is rebuilt, never used).
+      Llama-3.2-1B: 37.3 s -> 1.2 s, tensors identical; 3.3 GB on disk. RoPE rows are cached to 4096
+      and sliced (exact). Tests: cache == fresh derivation, a flipped bit is detected and rebuilt.
+
+## Speed round 2 (2026-12-27, one RTX 6000 Ada, Llama-3.2-1B portable, B=256)
+
+- [x] **CDF-free lookup** (`kernels.freqs_lookup`, engine `step_lookup`): the coder reads one (symbol,
+      start, freq) per lane, so the 262 MB CDF is no longer written. Block sums + one-block scan, same
+      integer frequencies (tests vs the CDF incl. first/last symbol, slot edges, block edges; Triton 3.8
+      and 3.9; compiles for sm75). Tail 1.58 -> 0.99 ms. Step: t=8 12.28 -> 11.80 ms, t=1016 24.44 ->
+      23.92 ms, t=1900 37.83 -> 37.22 ms (+2-4%).
+- [x] **Carry prefix**: a batched prefill is 4x faster on the CPU (3.7 s vs 15.0 s for 64 tokens, B=4)
+      but 5.5x slower on the GPU (10.2 s vs 1.8 s for 128 tokens: it runs the unfused integer path), so
+      the CPU prefills and GPUs run C captured steps. Same archive bytes either way (test). The prefix
+      was never the carry cost: 1.8 s per wave, <3% of compress time. Carry's cost on enwik8_10M (24%)
+      is the shorter segments and wave rounding (seg 1920 -> 6 waves instead of 5). carry 128 archive
+      byte-identical to before (949,056 bytes).
+- [ ] **LM head**: 1.91 ms, ~2.4x its floor (4 int8 GEMMs, ~537 G int8 ops + 262 MB int64 logits);
+      tile sweeps found nothing better. Options: fuse the row max into the epilogue (saves one logits read
+      in the lookup, ~0.25 ms), int32 logits (needs a range rule in the spec).
+- [ ] **Attention dominates at long context**: step 11.8 ms at t=8 vs 37 ms at t=1900. K/V reads are
+      ~530 MB per layer per step at t=1016 (int16 K and V, 256 lanes); the exact two-pass softmax reads
+      K twice. Storing pass-1 scores instead of re-reading K would cut ~1/6 of that traffic.
 - [ ] PyPI release.
 
 ## Decisions (2026-12-25)

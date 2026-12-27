@@ -178,3 +178,24 @@ def test_gpu_encode_cpu_decode(codec):
     assert g.decompress(blob) == data
     assert codec.decompress(blob) == data          # made on the GPU, decoded on the CPU
     assert codec.compress(data) == blob            # and the CPU encoder writes the same bytes
+
+
+def _stepwise_prefill(self, pre, C):
+    """The original carry prefix: C single decode steps (the reference for the batched prefill)."""
+    import torch
+    inp = torch.full((pre.shape[0],), self.start_id, dtype=torch.int64, device=self.device)
+    for t in range(C):
+        self.step_cdf(inp, t)
+        inp = pre[:, t]
+    return inp
+
+
+def test_batched_prefill_equals_stepwise(codec_carry, monkeypatch):
+    """The carry prefix runs as one batched forward; the archive must be byte-identical to running it
+    as C single decode steps, and each decodes the other's archive."""
+    from llm_compressor.portable.engine import IntLockstep
+    data = NEWS + CASES["unicode"]
+    fast = codec_carry.compress(data)
+    monkeypatch.setattr(IntLockstep, "_prefill", _stepwise_prefill)
+    slow = codec_carry.compress(data)
+    assert slow == fast and codec_carry.decompress(fast) == data

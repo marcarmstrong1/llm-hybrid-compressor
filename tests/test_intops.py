@@ -156,6 +156,43 @@ def test_freqs_cdf_kernel_matches_reference():
     assert (ref[:, -1] == 1 << 28).all()
 
 
+@pytest.mark.skipif(not GPU, reason="set RUN_GPU=1")
+@pytest.mark.parametrize("V", [50001, 1024, 1000, 2049])
+def test_freqs_lookup_kernel_matches_cdf(V):
+    """The CDF-free lookup gives exactly what the coder reads from the CDF: for encode, (start, freq)
+    of the symbol; for decode, the symbol whose range holds the slot (searchsorted right - 1)."""
+    from llm_compressor.portable import kernels as K
+    from llm_compressor.portable import model as M
+    torch.manual_seed(V)
+    B = 6
+    lg = (torch.randn(B, V, dtype=torch.float64) * 4 * (1 << M.F_H)).long()
+    lg[1, 10] = lg[1, V - 1] = lg[1].max() + 12345   # tie: the remainder goes to the lowest index
+    lg[2] = 7                                        # flat row
+    lg[4, 0] = lg[4].max() + (200 << M.F_H)          # all the mass on symbol 0
+    lg[5, V - 1] = lg[5].max() + (200 << M.F_H)      # ... on the last symbol
+    lm = _intlm_stub()
+    cdf = torch.nn.functional.pad(lm.freqs(lg, 28).cumsum(-1), (1, 0))
+    clamp, l2e = 32 << M.F_H, lm.l2e
+    for rep in range(8):
+        sym = torch.randint(0, V, (B,))
+        if rep == 0:
+            sym[:] = 0
+        if rep == 1:
+            sym[:] = V - 1
+        if rep == 2:
+            sym[:] = min(1023, V - 1)                # last symbol of the first block
+        s_ref = cdf.gather(1, sym[:, None])[:, 0]
+        f_ref = cdf.gather(1, sym[:, None] + 1)[:, 0] - s_ref
+        out = K.freqs_lookup(lg.cuda(), sym.cuda(), l2e, clamp, 28, decode=False)
+        assert torch.equal(out[1].cpu(), s_ref) and torch.equal(out[2].cpu(), f_ref)
+        # decode: slots at the start, the end and the middle of each symbol's range
+        for slot in (s_ref, s_ref + f_ref - 1, s_ref + f_ref // 2):
+            d = K.freqs_lookup(lg.cuda(), slot.cuda(), l2e, clamp, 28, decode=True)
+            want = torch.searchsorted(cdf, slot[:, None], right=True)[:, 0] - 1
+            assert torch.equal(d[0].cpu(), want) and torch.equal(d[0].cpu(), sym)
+            assert torch.equal(d[1].cpu(), s_ref) and torch.equal(d[2].cpu(), f_ref)
+
+
 @pytest.mark.parametrize("dev", DEVICES)
 def test_kv_range_flag(dev):
     from llm_compressor.portable import model as M
