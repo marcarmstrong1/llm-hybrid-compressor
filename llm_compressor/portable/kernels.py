@@ -331,7 +331,7 @@ def _limb_gemm_kernel(XH, XL, WH, WL, R, MC, KE, BIAS, RES, Y, M, N, K, fx_minus
     tl.store(Y + rm[:, None] * sy + rn[None, :], y, mask=mmask[:, None] & nmask[None, :])
 
 
-def limb_linear(x, Fx, p, F_out, res=None):
+def limb_linear(x, Fx, p, F_out, res=None, cfg=None):
     """Fused ``IntLM._qlinear``: x (M, K) int64 at F = Fx -> (M, N) int64 at F_out (+ res, if given)."""
     from .model import F_H
     assert F_out == F_H, "the bias epilogue assumes F_out == F_H"
@@ -344,7 +344,7 @@ def limb_linear(x, Fx, p, F_out, res=None):
     M = x.shape[0]
     y = torch.empty((M, N), dtype=torch.int64, device=x.device)
     bias = p["b"] if p["b"] is not None else p["m"]
-    BM, BN, BK = 64, 64, 64
+    BM, BN, BK, nw, ns = cfg or (64, 64, 64, 4, 3)
     grid = (triton.cdiv(M, BM), triton.cdiv(N, BN))
     if res is not None:
         assert res.shape == (M, N) and res.dtype == torch.int64
@@ -352,7 +352,7 @@ def limb_linear(x, Fx, p, F_out, res=None):
     _limb_gemm_kernel[grid](xh, xl, wh, wl, r, p["m"], p["ke"], bias, rs, y, M, N, K, Fx - F_out,
                             xh.stride(0), wh.stride(0), y.stride(0), rs.stride(0), TWO_W=len(limbs) > 1,
                             HAS_BIAS=p["b"] is not None, HAS_RES=res is not None, BM=BM, BN=BN, BK=BK,
-                            num_warps=4)
+                            num_warps=nw, num_stages=ns)
     return y
 
 

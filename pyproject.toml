@@ -21,6 +21,7 @@ dependencies = [
     "zstd",
     "huggingface_hub",
     "safetensors",
+    "mpmath",
 ]
 
 [project.optional-dependencies]

@@ -32,13 +32,13 @@ def read_header(blob: bytes):
     if rd.take(2) != C.MAGIC:
         raise ValueError("not a Hybrid-LLM v2 archive")
     ver = rd.u8()
-    if ver not in (2, 3):
+    if ver not in (2, 3, C.PORTABLE_VERSION):
         raise ValueError(f"unsupported archive version {ver}")
-    h = {"version": ver}
+    h = {"version": ver, "portable": ver == C.PORTABLE_VERSION}
     code = rd.varint()
     h["model"] = C.MODEL_REGISTRY[code] if code else rd.take(rd.varint()).decode()
     h["fingerprint"] = rd.u32()
-    if ver >= 3:
+    if ver == 3:
         h["stack_hash"] = rd.u32()
         h["family"] = {v: k for k, v in FAMILY_CODES.items()}[rd.u8()]
         h["cdf"] = {v: k for k, v in CDF_CODES.items()}[rd.u8()]
@@ -46,6 +46,15 @@ def read_header(blob: bytes):
     h["prec"], h["batch"], h["seg_len"] = rd.u8(), rd.varint(), rd.varint()
     h["flags"] = rd.u8() if ver >= 3 else 0
     return h, rd
+
+
+def _engine_desc(h):
+    """The decode-side settings an archive needs (used for the codec cache key)."""
+    if h["portable"]:
+        return dict(model_id=h["model"], batch=h["batch"], prec=h["prec"], portable=True)
+    mode = "graph" if h["family"] == "eager" else h["family"]
+    return dict(model_id=h["model"], batch=h["batch"], prec=h["prec"], mode=mode, cdf=h["cdf"],
+                attn_bucket=h["attn_bucket"])
 
 
 _CODECS = {}
@@ -57,26 +66,34 @@ def decompress(blob: bytes, device="cuda", allow_stack_mismatch=False, **kw) -> 
     if h["version"] < 3:
         raise ValueError("version-2 archives do not record engine settings: decode them with "
                          "HybridV2(...).decompress() configured like the encoder")
-    mode = "graph" if h["family"] == "eager" else h["family"]
-    key = (h["model"], h["batch"], h["prec"], mode, h["cdf"], h["attn_bucket"], device)
+    desc = _engine_desc(h)
+    key = (tuple(sorted(desc.items())), device)
     if key not in _CODECS:
         _CODECS.clear()  # one model resident at a time
-        _CODECS[key] = HybridV2(model_id=h["model"], batch=h["batch"], prec=h["prec"], mode=mode,
-                                cdf=h["cdf"], attn_bucket=h["attn_bucket"], device=device, **kw)
+        _CODECS[key] = HybridV2(device=device, **desc, **kw)
     return _CODECS[key].decompress(blob, allow_stack_mismatch=allow_stack_mismatch)
 
 
 class HybridV2:
     def __init__(self, model_id="meta-llama/Llama-3.1-8B-Instruct", batch=64, seg_len="auto",
                  max_seg_len=2048, prec=28, device="cuda", dtype=None, mode="eager", attn_bucket=0, cdf="torch",
-                 scout_block=2048, scout_lo=1.05, scout_hi=3.0, verify=False):
+                 scout_block=2048, scout_lo=1.05, scout_hi=3.0, verify=False, portable=False, wbits=16):
         """verify: decode every wave right after encoding it (about 2x compress time) and send any run
-        that does not reproduce to zstd. Guards against a non-deterministic engine on this machine."""
+        that does not reproduce to zstd. Guards against a non-deterministic engine on this machine.
+
+        portable: use the integer engine (``llm_compressor.portable``, container v4). Its archives decode
+        bit-exactly on any CPU or GPU; mode/cdf/attn_bucket/dtype do not apply."""
         import torch
 
-        from .engine import LockstepLM
-        self.engine = LockstepLM(model_id, batch=batch, device=device,
-                                 dtype=dtype or torch.bfloat16, prec=prec, mode=mode, attn_bucket=attn_bucket, cdf=cdf)
+        self.portable = portable
+        if portable:
+            from ..portable.engine import IntLockstep
+            self.engine = IntLockstep(model_id, batch=batch, device=device, wbits=wbits,
+                                      max_seg_len=max_seg_len, prec=prec)
+        else:
+            from .engine import LockstepLM
+            self.engine = LockstepLM(model_id, batch=batch, device=device, dtype=dtype or torch.bfloat16,
+                                     prec=prec, mode=mode, attn_bucket=attn_bucket, cdf=cdf)
         self.model_id = model_id
         self.batch = batch
         self.seg_len = seg_len
@@ -99,7 +116,8 @@ class HybridV2:
         return {"model": self.model_id, "batch": self.batch, "seg_len": self.seg_len,
                 "max_seg_len": self.max_seg_len,
                 "prec": self.prec, "mode": self.engine.mode,
-                "attn_bucket": self.engine.attn_bucket, "cdf": self.engine.cdf, "verify": self.verify}
+                "attn_bucket": self.engine.attn_bucket, "cdf": self.engine.cdf, "verify": self.verify,
+                "portable": self.portable}
 
     def _encode_llm(self, runs):
         """Encode all LLM runs. Returns (seg_len, waves, info_bits, failed run indices)."""
@@ -115,7 +133,15 @@ class HybridV2:
         for w in range(0, len(segs), B):
             layout = segs[w:w + B]
             toks = [runs[r][2][i:i + n] for r, i, n in layout]
-            words, bits = eng.encode_wave(toks, seg_len)
+            if self.portable:
+                from ..portable.engine import KVRangeError
+                try:
+                    words, bits = eng.encode_wave(toks, seg_len)
+                except KVRangeError:  # outside the integer spec's range: these runs go to zstd
+                    failed |= {r for r, _, _ in layout}
+                    continue
+            else:
+                words, bits = eng.encode_wave(toks, seg_len)
             if self.verify:
                 try:
                     back = eng.decode_wave(words, [len(t) for t in toks], seg_len)
@@ -151,17 +177,20 @@ class HybridV2:
                 runs[i] = (k, runs[i][1], payload)
 
         out = bytearray(C.MAGIC)
-        out.append(C.VERSION)
+        out.append(C.PORTABLE_VERSION if self.portable else C.VERSION)
         code = C.MODEL_CODES.get(self.model_id, 0)
         put_varint(out, code)
         if code == 0:
             mid = self.model_id.encode()
             put_varint(out, len(mid))
             out += mid
-        out += struct.pack("<II", eng.fingerprint, eng.stack_hash)
-        out.append(FAMILY_CODES["eager" if eng.mode == "graph" else eng.mode])
-        out.append(CDF_CODES[eng.cdf])
-        put_varint(out, eng.attn_bucket)
+        if self.portable:
+            out += struct.pack("<I", eng.fingerprint)
+        else:
+            out += struct.pack("<II", eng.fingerprint, eng.stack_hash)
+            out.append(FAMILY_CODES["eager" if eng.mode == "graph" else eng.mode])
+            out.append(CDF_CODES[eng.cdf])
+            put_varint(out, eng.attn_bucket)
         out.append(self.prec)
         put_varint(out, self.batch)
         put_varint(out, seg_len)
@@ -203,7 +232,10 @@ class HybridV2:
         h, rd = read_header(blob)
         if h["model"] != self.model_id:
             raise ValueError(f"archive needs model {h['model']}, codec has {self.model_id}")
-        if h["version"] >= 3:
+        if h["portable"] != self.portable:
+            raise ValueError(f"archive is {'portable (v4)' if h['portable'] else 'bf16 (v3)'}, codec is "
+                             f"{'portable' if self.portable else 'bf16'} (codec.decompress() configures itself)")
+        if h["version"] == 3:
             want = {"mode family": h["family"], "cdf": h["cdf"], "attn_bucket": h["attn_bucket"]}
             have = {"mode family": "eager" if eng.mode == "graph" else eng.mode, "cdf": eng.cdf,
                     "attn_bucket": eng.attn_bucket}
@@ -211,9 +243,12 @@ class HybridV2:
                 raise ValueError(f"archive needs engine {want}, codec has {have} "
                                  "(or use codec.decompress(), which configures itself)")
         if h["fingerprint"] != eng.fingerprint:
+            if self.portable:
+                raise ValueError("portable fingerprint mismatch: archive was made with a different model "
+                                 f"revision or integer spec (this codec: {eng.spec_string})")
             raise ValueError("model fingerprint mismatch: archive was made with a different model "
                              "revision, dtype, precision or engine variant (mode family, cdf, attn_bucket)")
-        if h["version"] >= 3 and h["stack_hash"] != eng.stack_hash and not allow_stack_mismatch:
+        if h["version"] == 3 and h["stack_hash"] != eng.stack_hash and not allow_stack_mismatch:
             raise StackMismatchError(
                 f"archive was made on a different software/hardware stack (crc {h['stack_hash']:08x}; "
                 f"this machine {eng.stack_hash:08x}: {eng.stack}). Decoding is only guaranteed on the "

@@ -13,6 +13,7 @@ Number formats (F = fractional bits):
 - K/V cache: 16-bit with a per-(token, kv-head) power-of-two shift (same bytes as bf16)
 - softmax / CDF: log2-domain fixed point (F 20) and table exp2 in Q.30; attention weights Q.15
 """
+import hashlib
 import math
 
 import torch
@@ -24,6 +25,7 @@ G_NORM = 10
 PROB_BITS = 15          # attention probabilities: Q.15, so p * v fits in 31 bits
 KV_SHIFT_MAX = 15       # K/V cache shifts; larger means |value| > 2^(KV_SHIFT_MAX + 15 - F_H) = 1024
 SPEC = "hzint-1"
+ROPE_HASH_ROWS = 256
 
 
 def _fp64_mm_limbs(p, w, bits=16):
@@ -61,6 +63,36 @@ def attend(qq, rq, kq, rk, vq, rv, mask, cl, lim_base):
 
 # ---------------------------------------------------------------------------------------------
 # exact conversion from the checkpoint's floats
+
+def resolve_revision(model_id):
+    """The Hub commit of the cached checkpoint (transformers 5 no longer records it in the config):
+    its snapshot directory name. A local directory gives "local"; anything else "?"."""
+    import os
+    from pathlib import Path
+    if os.path.isdir(model_id):
+        return "local"
+    try:
+        from huggingface_hub import hf_hub_download
+        p = Path(hf_hub_download(model_id, "config.json"))
+        if p.parent.parent.name == "snapshots":
+            return p.parent.name
+    except Exception:
+        pass
+    return "?"
+
+
+def kernels_supported(device):
+    """The fused Triton kernels need CUDA, Triton and int8 tensor-core dot (compute capability 8.0+).
+    Without them the torch integer path runs: same bits, slower."""
+    device = torch.device(device)
+    if device.type != "cuda":
+        return False
+    try:
+        import triton  # noqa: F401
+    except ImportError:
+        return False
+    return torch.cuda.get_device_capability(device) >= (8, 0)
+
 
 def _merge(ly, names, wbits):
     """Concatenate linears along the output axis (each output column is independent, so the merged
@@ -210,8 +242,12 @@ class IntLM:
             ly["qkv"] = _merge(ly, ("q", "k", "v"), wbits)
             ly["gu"] = _merge(ly, ("gate", "up"), wbits)
         del sd
-        cos, sin = rope_tables(cfg, self.d, max_pos)
+        cos, sin = rope_tables(cfg, self.d, max(max_pos, ROPE_HASH_ROWS))
+        # the first ROPE_HASH_ROWS rows identify the RoPE formula and scaling (independent of max_pos)
+        self.rope_hash = hashlib.sha256(repr((cos[:ROPE_HASH_ROWS].tolist(),
+                                              sin[:ROPE_HASH_ROWS].tolist())).encode()).hexdigest()[:16]
         self.cos, self.sin = cos.to(dev), sin.to(dev)
+        self.revision = resolve_revision(model_id)
         self.eps60 = mp_const(lambda mp: mp.mpf(cfg.rms_norm_eps), 60)
         self.cl = mp_const(lambda mp: mp.log(mp.e, 2) / mp.sqrt(self.d), 30)       # log2(e)/sqrt(d), Q.30
         self.l2e = I.log2e_q30()
@@ -219,7 +255,7 @@ class IntLM:
         self.attn_lim_base = I.ceil_sqrt_int(576 * self.d)  # ceil(24 sqrt(d)): natural-units clamp of 24
         self.V = cfg.vocab_size
         self.spec = f"{SPEC}-w{wbits}"
-        self.use_kernels = True
+        self.use_kernels = kernels_supported(self.device)  # Triton int8 tl.dot: sm80+; else the torch path
 
     # --- building blocks ---------------------------------------------------------------------
 

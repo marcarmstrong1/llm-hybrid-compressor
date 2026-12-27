@@ -16,6 +16,13 @@ Layout (all integers are LEB128 varints unless noted):
         LLM:  n_tokens, crc32 (4 bytes LE) of the original bytes
     LLM section: n_waves, then per wave: n_words, then n_words uint32 LE
 
+Version 4 is the portable integer mode (``llm_compressor.portable``): the same layout without the v3
+engine fields (no stack hash: it decodes on any CPU or GPU):
+
+    magic  b"HZ" + version byte (4)
+    model, fingerprint (crc32 of model id, revision, hzint spec + weight bits, intops table hash,
+    RoPE table hash, prec), prec (1 byte), batch, seg_len, flags (1 byte), then runs and waves as above.
+
 All LLM runs are tokenized separately, cut into segments of <= seg_len tokens, and the global segment
 list is coded in waves of `batch` segments. The decoder rebuilds the segment layout from the run token
 counts and (batch, seg_len), so the only per-wave cost is one varint.
@@ -41,6 +48,7 @@ class IntegrityError(ValueError):
 
 MAGIC = b"HZ"
 VERSION = 3
+PORTABLE_VERSION = 4
 RAW, ZSTD, LLM = 0, 1, 2
 
 # Short codes for common models keep the header small (it matters for files of a few KB).

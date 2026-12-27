@@ -20,6 +20,7 @@ __version__ = "0.2.0"
 __all__ = ["compress", "decompress", "compress_file", "decompress_file", "PRESETS", "get_codec"]
 
 _CODECS = {}
+_DECODE_OVERRIDES = {}  # e.g. {"device": "cpu"} to force CPU decoding of portable archives (tests, CLI)
 
 
 def _quiet():
@@ -29,17 +30,31 @@ def _quiet():
 
 def _decode_key(cfg):
     """Settings a decoder must match: codecs that agree on these can share one loaded model."""
+    if cfg.get("portable"):
+        return (cfg["model_id"], cfg.get("batch", 64), cfg.get("prec", 28), "portable", cfg.get("wbits", 16),
+                cfg.get("device", "cuda"))
     mode = "graph" if cfg.get("mode", "eager") in ("eager", "graph") else cfg["mode"]
     return (cfg["model_id"], cfg.get("batch", 64), cfg.get("prec", 28), mode, cfg.get("cdf", "torch"),
             cfg.get("attn_bucket", 0))
 
 
 def get_codec(preset=DEFAULT, **overrides):
-    """A cached HybridV2 for a preset (plus overrides). Claims an idle GPU on first use."""
-    from .gpu import claim_idle_gpu
-    claim_idle_gpu()
+    """A cached HybridV2 for a preset (plus overrides). Claims an idle GPU on first use.
+
+    Portable codecs run on the CPU when no GPU is idle (or with device="cpu"): same archive bytes, but
+    much slower. The bf16 presets need a GPU."""
+    from .gpu import NoIdleGPU, claim_idle_gpu
     _quiet()
     cfg = dict(PRESETS[preset], **overrides) if preset else dict(overrides)
+    if cfg.get("device") != "cpu":
+        try:
+            claim_idle_gpu()
+        except NoIdleGPU:
+            if not cfg.get("portable"):
+                raise
+            import sys
+            print("hzip: no idle GPU; running the portable engine on the CPU (slow)", file=sys.stderr)
+            cfg["device"] = "cpu"
     key = _decode_key(cfg)
     if key not in _CODECS:
         _CODECS.clear()  # one model resident at a time
@@ -56,12 +71,11 @@ def get_codec(preset=DEFAULT, **overrides):
 
 def _codec_for_blob(blob):
     from llm_compressor.v2.codec import read_header
+    from llm_compressor.v2.codec import _engine_desc
     h, _ = read_header(blob)
     if h["version"] < 3:
         raise ValueError("version-2 containers do not record engine settings; use HybridV2 directly")
-    mode = "graph" if h["family"] == "eager" else h["family"]
-    return get_codec(None, model_id=h["model"], batch=h["batch"], prec=h["prec"], mode=mode,
-                     cdf=h["cdf"], attn_bucket=h["attn_bucket"])
+    return get_codec(None, **_engine_desc(h), **_DECODE_OVERRIDES)
 
 
 def _compress_frame(codec, verify):

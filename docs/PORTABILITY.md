@@ -1,9 +1,10 @@
 # Portable archives: design notes (draft, 2026-12-26)
 
-> **Status (2026-12-26): the integer reference model works.** `llm_compressor/portable/` (spec
-> `hzint-0`, Llama and Qwen2 families) matches bf16 compression exactly and gives bit-identical
-> frequency tables on GPU (int8 tensor cores) and CPU (fp64 BLAS). See "Integer reference model"
-> below. The engine, container and cross-machine tests are next.
+> **Status (2026-12-26): portable archives work end to end.** `HybridV2(portable=True)` / the hzip
+> `portable` preset writes container v4 archives from the all-integer model (spec `hzint-1`, Llama and
+> Qwen2 families) at bf16-level BPC. A GPU-made archive decodes on the CPU and the CPU re-encodes the
+> same bytes (tests). The fused GPU engine runs at about 21K tok/s (Llama-3.2-1B) and 34K tok/s
+> (Qwen2.5-0.5B) at B=256. Next: validation on other GPUs (`bench/colab_portable.ipynb`) and GEMM tuning.
 
 **Goal:** an `.hz` archive made on one machine decodes on any other supported machine. Today it
 decodes only on the same GPU model with the same software stack (`StackMismatchError` otherwise).
@@ -167,6 +168,22 @@ valid tables, CPU limb vs fp64, prefix consistency and GPU vs CPU (SmolLM2-135M)
 Unoptimized speed: about 800–1100 tok/s in full-sequence mode (no KV cache, no batching, fp64
 attention), against about 40K tok/s for the bf16 engine. The engine work is next.
 
+## Container v4 (built 2026-12-26)
+
+Header: magic, version 4, model, fingerprint, prec, batch, seg_len, flags; runs and waves as in v3.
+No stack hash and no engine fields. The fingerprint is the crc32 of
+
+    model id | Hub revision (snapshot commit) | hzint-1-w16 | intops table hash | RoPE table hash | prec
+
+and a mismatch is refused with both spec strings in the message. The rANS end-state and CRC checks
+are unchanged. The spec range limit (K/V shift <= 15) is checked on every device; a wave that exceeds it
+raises `KVRangeError` and its runs go to zstd (deterministic, so every encoder makes the same choice).
+
+The fused Triton kernels need compute capability 8.0+ (int8 `tl.dot`); older GPUs (T4) and the CPU run
+the torch integer path, which gives the same bits. Fixtures for the cross-machine check:
+`bench/make_portable_fixtures.py` -> `bench/fixtures/portable/` (Qwen2.5-0.5B, not gated, B=4; made on
+the CPU, since portable archives are the same bytes on every device).
+
 ## Validation hardware
 
 Colab is available (user, 2026-12-26). It offers T4 (sm75, Turing: no bf16, has int8 tensor
@@ -189,14 +206,14 @@ silent corruption).
 2. ~~**Integer reference model**~~ (done: `llm_compressor/portable/`, torch integer ops on CPU and
    GPU). It is slow but exact, and it is the specification. Define the quantized model format (int8 weights, scales as integer multiplier
    plus shift), with its hash recorded in the header.
-3. **GPU integer engine:**
+3. ~~**GPU integer engine**~~ (done: `portable/engine.py`, `portable/kernels.py`):
    - `torch._int_mm` / int8 tensor cores for GEMMs;
    - Triton kernels for the fixed-point nonlinear ops, written with integer ops only, so compiler
      changes cannot alter results;
    - CUDA graph capture as today.
 
    Must match the reference exactly on every op.
-4. **Container v4:** a portable flag. The stack hash is replaced by the integer-spec version and the
+4. ~~**Container v4**~~ (done, see "Container v4" below): a portable flag. The stack hash is replaced by the integer-spec version and the
    quantized-model hash. The rANS end-state and CRC checks stay.
 5. **Cross-device validation:**
    - GPU 0 vs GPU 1;

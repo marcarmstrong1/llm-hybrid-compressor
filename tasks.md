@@ -278,7 +278,8 @@ Scope follows the 2026-12-25 decision (same-machine first). Cross-hardware deter
       conversion from bits, all-integer forward. Real BPC equals bf16 (Llama-1B 0.9120 / 0.9120, Qwen-0.5B
       0.9687 / 0.9686; W8 +0.1%). GPU vs CPU tables bit-identical (`bench/portable_bpb.py --xcheck`).
 - [ ] Llama-3.1-8B (head_dim 128, d 4096: recheck the RMSNorm and accumulation bounds) and more corpora.
-- [ ] Spec hash: model id + revision + wbits + `intops.spec_hash()` + RoPE table hash, recorded in the header.
+- [x] Spec fingerprint: model id + Hub revision + spec/wbits + `intops.spec_hash()` + RoPE table hash + prec
+      (`IntLockstep.spec_string`), recorded in the v4 header.
 - [x] Spec hzint-1: K/V cache 16-bit with per-(token, kv-head) power-of-two shifts, attention weights Q.15
       (Llama-1B 0.9119, Qwen-0.5B 0.9686: still bf16 parity).
 - [x] `llm_compressor/portable/engine.py` `IntLockstep`: lockstep KV-cache step with the LockstepLM wave API.
@@ -301,8 +302,18 @@ Scope follows the 2026-12-25 decision (same-machine first). Cross-hardware deter
       B=256, tok/s at t = 8 / 512 / 1016: Llama-1B 21196 / 12057 / 9794; Qwen-0.5B 34011 / 23958 / 19010.
       Llama-1B step GPU time 11 ms: GEMMs 7.0, freqs_cdf 1.6, attention 1.1, the rest 1.1.
 - [ ] GEMM tuning (tile sizes / split-K for M = 256; the LM head is the largest) and a faster freqs_cdf.
-- [ ] Codec: route a `KVRangeError` block to the fallback codec.
-- [ ] Container v4 portable flag; cross-device and cross-stack validation.
+- [x] Codec: `HybridV2(portable=True)` writes container v4; a `KVRangeError` wave sends its runs to zstd.
+      hzip preset `portable` (Llama-3.2-1B, B=256); with no idle GPU a portable codec runs on the CPU.
+      Tests: `tests/test_portable_codec.py` (CPU round trips incl. empty/1-byte/unicode/binary/mixed,
+      v4 header, fingerprint refusal, KV fallback, hzip dispatch; RUN_GPU=1 adds GPU encode -> CPU decode).
+- [x] Fused kernels gated on compute capability 8.0+ (`model.kernels_supported`); older GPUs use the
+      torch integer path (no graph).
+- [ ] Cross-machine validation: `bench/colab_portable.ipynb` (fixtures in `bench/fixtures/portable/`,
+      dry-run on this CPU: all bit-exact). Run on Colab T4 / L4 / A100. Also: Llama-1B fixtures (gated
+      model) and the bf16 negative control (needs a v3 fixture made on a GPU here).
+- [ ] Run the GPU tests for this change once a GPU is idle (both were busy with another user's jobs).
+- [ ] bf16 v3 fingerprint records revision "?" under transformers 5 (`config._commit_hash` is gone);
+      use `portable.model.resolve_revision` there too (changes v3 fingerprints: old archives refused).
 
 ---
 

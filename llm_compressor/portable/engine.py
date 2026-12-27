@@ -5,6 +5,8 @@ drive either. Each step is pure integer arithmetic (``IntLM.layer``), and the fr
 ones ``IntLM.forward_logits`` gives for the same prefix (checked by tests). So an archive encoded on
 one device decodes on any other: GPU or CPU, any vendor or library version.
 """
+import zlib
+
 import numpy as np
 import torch
 
@@ -30,9 +32,17 @@ class IntLockstep:
         tok = self.tokenizer
         self.start_id = tok.bos_token_id if tok.bos_token_id is not None else tok.eos_token_id
         self.family = self.lm.spec
+        # codec-facing attributes (same names as LockstepLM's)
+        self.mode, self.cdf, self.attn_bucket = "portable", "int", 0
+        self.revision = self.lm.revision
+        from . import intops as I
+        self.spec_string = f"{model_id}|{self.revision}|{self.lm.spec}|{I.spec_hash()}|{self.lm.rope_hash}|{prec}"
+        self.fingerprint = zlib.crc32(self.spec_string.encode()) & 0xFFFFFFFF
         self._cache = None
         self._graph = None
-        self.use_graph = not check  # check mode asserts on device values, which a graph cannot do
+        # check mode asserts on device values, which a graph cannot do; the graph needs the fused kernels
+        # (the torch decode path takes the attention length from a host int)
+        self.use_graph = not check and self.lm.use_kernels
 
     @property
     def max_seg_len(self):
