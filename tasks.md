@@ -373,6 +373,11 @@ Scope follows the 2026-12-25 decision (same-machine first). Cross-hardware deter
       test `test_kernel_level1_graph_engine_matches_reference_and_cpu` forces level 1 on sm80+).
       Why: the torch path issues ~6000 tiny ops per step (CPU profile: 197 ms/step at B=4, only ~25%
       in GEMMs), so on a GPU it is launch-bound. Validate on Colab T4 (notebook now reports kernel_level).
+      First T4 run (2026-12-27) failed: Triton 3.8 (Colab's) crashes in `TritonGPUCoalesce` on the
+      CUDA-core attention kernel, on every arch (an integer `//`/`%` on a 3-D-reduction layout; Triton 3.9
+      is fine, and sm80+ never uses this kernel). Fix: the kernel writes num and den, exact torch floor
+      division finishes. Reproduced and checked here with Triton 3.8.0 in a scratch dir: all five level-1
+      kernels compile for sm75; attention + level-1 tests pass under 3.8 on sm89 (41).
 - [ ] CPU speed (not scheduled): B=4 ~200 ms/step, B=32 ~760 ms/step (~42 tok/s), B=128 ~2.8 s/step (~45
       tok/s: throughput plateaus, so batching does not rescue it; freqs 750 ms, _qlinear 820 ms at B=128). At B=32 `freqs` is
       206 ms (~30 int64 passes over B x V) and `_qlinear` 325 ms (fp64 GEMMs read 8 bytes/weight). CPU

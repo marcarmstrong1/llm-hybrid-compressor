@@ -37,7 +37,7 @@ def _exp2_neg(t, T1, T2):
 
 
 @triton.jit
-def _attn_decode_kernel(QQ, RQ, KQ, RK, VQ, RV, O, LEN, T1, T2,
+def _attn_decode_kernel(QQ, RQ, KQ, RK, VQ, RV, O, DEN, LEN, T1, T2,
                         cl, lim_base, R,
                         sq_b, sq_h, sq_r, sk_b, sk_h, sk_s, sr_b, sr_h, so_b, so_h, so_r,
                         RP: tl.constexpr, D: tl.constexpr, BS: tl.constexpr):
@@ -91,8 +91,10 @@ def _attn_decode_kernel(QQ, RQ, KQ, RK, VQ, RV, O, LEN, T1, T2,
         w = v << rv[:, None]                                                        # (BS, D)
         num += tl.sum(p[:, :, None] * w[None, :, :], axis=1)
         den += tl.sum(p, axis=1)
-    o = _floordiv(2 * num + den[:, None], 2 * den[:, None])
-    tl.store(O + b * so_b + h * so_h + r_idx[:, None] * so_r + d_idx[None, :], o, mask=rmask[:, None])
+    # The rounding division is left to attn_decode (exact torch integer ops): Triton 3.8 fails to
+    # compile an integer // or % on this reduction layout (TritonGPUCoalesce), on every arch.
+    tl.store(O + b * so_b + h * so_h + r_idx[:, None] * so_r + d_idx[None, :], num, mask=rmask[:, None])
+    tl.store(DEN + (b * tl.num_programs(1) + h) * R + r_idx, den, mask=rmask)
 
 
 def attn_decode(qq, rq, kq, rk, vq, rv, kv_len, cl, lim_base, BS=None, impl="tc"):
@@ -111,12 +113,16 @@ def attn_decode(qq, rq, kq, rk, vq, rv, kv_len, cl, lim_base, BS=None, impl="tc"
         kern, RP, BS = _attn_decode_tc_kernel, max(16, triton.next_power_of_2(R + 1)), BS or 32
     else:              # plain CUDA-core reference kernel
         kern, RP, BS = _attn_decode_kernel, triton.next_power_of_2(R), BS or 16
-    kern[(B, KVH)](
-        qq, rq, kq, rk, vq, rv, o, kv_len, t1, t2, cl, lim_base, R,
-        qq.stride(0), qq.stride(1), qq.stride(2), kq.stride(0), kq.stride(1), kq.stride(2),
-        rq.stride(0), rq.stride(1), o.stride(0), o.stride(1), o.stride(2),
-        RP=RP, D=D, BS=BS, num_warps=4)
-    return o
+    args = (qq.stride(0), qq.stride(1), qq.stride(2), kq.stride(0), kq.stride(1), kq.stride(2),
+            rq.stride(0), rq.stride(1), o.stride(0), o.stride(1), o.stride(2))
+    if impl == "tc":
+        kern[(B, KVH)](qq, rq, kq, rk, vq, rv, o, kv_len, t1, t2, cl, lim_base, R, *args,
+                       RP=RP, D=D, BS=BS, num_warps=4)
+        return o
+    den = torch.empty((B, KVH, R, 1), dtype=torch.int64, device=qq.device)
+    kern[(B, KVH)](qq, rq, kq, rk, vq, rv, o, den, kv_len, t1, t2, cl, lim_base, R, *args,
+                   RP=RP, D=D, BS=BS, num_warps=4)
+    return torch.div(2 * o + den, 2 * den, rounding_mode="floor")   # = round(num / den), half up
 
 
 # ---------------------------------------------------------------------------------------------
