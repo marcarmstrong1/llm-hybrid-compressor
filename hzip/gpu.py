@@ -20,8 +20,12 @@ MAX_UTIL_PCT = 10
 
 
 def _query(args):
-    out = subprocess.run(["nvidia-smi", *args, "--format=csv,noheader,nounits"],
-                         capture_output=True, text=True, check=True).stdout
+    """nvidia-smi rows; [] when there is no NVIDIA driver (no nvidia-smi, or it fails)."""
+    try:
+        out = subprocess.run(["nvidia-smi", *args, "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, check=True).stdout
+    except (FileNotFoundError, PermissionError, subprocess.CalledProcessError):
+        return []
     return [[c.strip() for c in line.split(",")] for line in out.strip().splitlines() if line.strip()]
 
 
@@ -62,6 +66,8 @@ def claim_idle_gpu(prefer=None, samples=5, interval_s=2.0):  # noqa: C901
         _CLAIMED = g
         return g
     import time
+    if not gpu_status():
+        raise NoIdleGPU("No NVIDIA GPU found (nvidia-smi is missing or reports no devices).")
     status = None
     for i in range(samples):
         cur = gpu_status()

@@ -156,8 +156,9 @@ def test_hzip_dispatch_cpu():
 
 
 @pytest.mark.skipif(not GPU, reason="set RUN_GPU=1")
-@pytest.mark.skipif(not GPU, reason="set RUN_GPU=1")
 def test_carry_gpu_encode_cpu_decode(codec_carry):
+    from hzip.gpu import claim_idle_gpu
+    claim_idle_gpu()
     from llm_compressor.v2.codec import HybridV2
     g = HybridV2(model_id=MODEL, batch=4, portable=True, device="cuda", max_seg_len=256, seg_len=64, carry=32)
     for data in (NEWS, CASES["mixed"], CASES["unicode"]):
@@ -166,6 +167,7 @@ def test_carry_gpu_encode_cpu_decode(codec_carry):
         assert codec_carry.compress(data) == blob
 
 
+@pytest.mark.skipif(not GPU, reason="set RUN_GPU=1")
 def test_gpu_encode_cpu_decode(codec):
     from hzip.gpu import claim_idle_gpu
     claim_idle_gpu()

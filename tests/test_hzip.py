@@ -164,3 +164,33 @@ def test_unrelated_load_errors_pass_through(monkeypatch):
     monkeypatch.setattr(hzip, "_CODECS", {})
     with pytest.raises(KeyError):
         hzip.get_codec("portable", device="cpu")
+
+
+def test_no_nvidia_driver_falls_back_to_cpu(monkeypatch, capsys):
+    """No nvidia-smi at all (a laptop, a CPU server, CI): NoIdleGPU, and portable runs on the CPU."""
+    import subprocess
+    import hzip
+    from hzip import gpu
+    from llm_compressor.v2 import codec as V
+
+    def no_smi(*a, **k):
+        raise FileNotFoundError(2, "No such file or directory: 'nvidia-smi'")
+    monkeypatch.setattr(subprocess, "run", no_smi)
+    monkeypatch.setattr(gpu, "_CLAIMED", None)
+    monkeypatch.delenv("HZ_GPU_CLAIMED", raising=False)
+    monkeypatch.delenv("HZIP_IGNORE_GPU_GUARD", raising=False)
+    with pytest.raises(gpu.NoIdleGPU, match="No NVIDIA GPU"):
+        gpu.claim_idle_gpu()
+    seen = {}
+
+    class Fake:
+        pass
+
+    def fake(**kw):
+        seen.update(kw)
+        return Fake()
+    monkeypatch.setattr(V, "HybridV2", fake)
+    monkeypatch.setattr(hzip, "_CODECS", {})
+    monkeypatch.setattr(hzip, "_CPU_FALLBACK", [])
+    hzip.get_codec("portable")
+    assert seen["device"] == "cpu" and "no idle GPU" in capsys.readouterr().err
