@@ -176,6 +176,7 @@ attention), against about 40K tok/s for the bf16 engine. The engine work is next
 | 2026-12-26 | Colab A100-SXM4-40GB (sm80) + Colab x86 CPU | torch 2.14.1+cu130, Triton 3.8.0, transformers 5.24.1, Python 3.13 | yes | **all bit-exact**: decode + re-encode of the 3 fixtures |
 | 2026-12-26 | Colab NVIDIA L4 (sm89) + Colab x86 CPU | same as the A100 run | yes | **all bit-exact** |
 | 2026-12-26 | Colab Tesla T4 (sm75) + Colab x86 CPU | same as the A100 run | no (torch integer path) | **all bit-exact** |
+| 2026-12-27 | Colab Tesla T4 (sm75) + Colab x86 CPU | same as the A100 run | kernel level 1 | **all bit-exact**; news_2k GPU decode 26.8 s (was 169 s), CPU 180 s |
 
 The A100 run differs from the machine that made the fixtures in GPU architecture, torch, CUDA, Triton,
 transformers and Python, and it still produced identical bytes, which is what the integer design
@@ -213,7 +214,9 @@ the CPU, since portable archives are the same bytes on every device).
 | 0 | CPU, or no Triton | the torch integer reference |
 
 Level 1 exists because the level-0 path issues ~6000 small ops per step and is launch-bound on a GPU
-(T4: 169 s vs 175 s on its CPU). It is tested on sm89 by forcing level 1; it has not yet run on a real sm75.
+(T4: 169 s vs 175 s on its CPU). Validated on a Colab T4 (2026-12-27, Triton 3.8): all bit-exact, news_2k GPU decode 169 s -> 26.8 s
+(CPU 180 s). Log: `bench/portability/colab_t4_level1_2026-12-27.json`. Triton 3.8 could not compile an
+integer division on the CUDA-core attention kernel's reduction layout, so that final division runs in torch.
 
 ## Memory (2026-12-27)
 

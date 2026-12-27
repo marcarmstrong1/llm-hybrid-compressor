@@ -367,7 +367,7 @@ Scope follows the 2026-12-25 decision (same-machine first). Cross-hardware deter
       Log: `bench/portability/colab_t4_2026-12-26.json`.
 - [x] **Colab NVIDIA L4 (sm89, fused kernels on), same software: ALL BIT-EXACT.**
       Log: `bench/portability/colab_l4_2026-12-26.json`.
-- [ ] Kernel level 1 for sm75 (T4), built 2026-12-27, GPU test passed on sm89 (forced level 1): the Triton kernels without
+- [x] Kernel level 1 for sm75 (T4), built 2026-12-27, GPU test passed on sm89 (forced level 1): the Triton kernels without
       int8 `tl.dot` (rmsnorm, RoPE + cache write, SiLU, CUDA-core attention `impl="simt"`, freqs_cdf)
       plus torch `_int_mm` limb GEMMs, all in one CUDA graph (`model.kernel_level`, `set_kernel_level`;
       test `test_kernel_level1_graph_engine_matches_reference_and_cpu` forces level 1 on sm80+).
@@ -378,6 +378,8 @@ Scope follows the 2026-12-25 decision (same-machine first). Cross-hardware deter
       is fine, and sm80+ never uses this kernel). Fix: the kernel writes num and den, exact torch floor
       division finishes. Reproduced and checked here with Triton 3.8.0 in a scratch dir: all five level-1
       kernels compile for sm75; attention + level-1 tests pass under 3.8 on sm89 (41).
+      **Colab T4 rerun (2026-12-27): kernel_level 1, ALL BIT-EXACT; news_2k GPU decode 169 s -> 26.8 s
+      (6.3x; CPU 180 s).** Log: `bench/portability/colab_t4_level1_2026-12-27.json`.
 - [ ] CPU speed (not scheduled): B=4 ~200 ms/step, B=32 ~760 ms/step (~42 tok/s), B=128 ~2.8 s/step (~45
       tok/s: throughput plateaus, so batching does not rescue it; freqs 750 ms, _qlinear 820 ms at B=128). At B=32 `freqs` is
       206 ms (~30 int64 passes over B x V) and `_qlinear` 325 ms (fp64 GEMMs read 8 bytes/weight). CPU

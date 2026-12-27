@@ -153,10 +153,11 @@ Tested so far, all bit-exact:
 | x86 CPU (this repo's fixtures) | **A100 (sm80)** with the fused kernels, and Colab's x86 CPU | torch 2.14, CUDA 13.0, Triton 3.8, Python 3.13 |
 | x86 CPU (this repo's fixtures) | **L4 (sm89)** with the fused kernels, and Colab's x86 CPU | torch 2.14, CUDA 13.0, Triton 3.8, Python 3.13 |
 | x86 CPU (this repo's fixtures) | **T4 (sm75)** on the plain PyTorch path, and Colab's x86 CPU | torch 2.14, CUDA 13.0, Python 3.13 |
+| x86 CPU (this repo's fixtures) | **T4 (sm75)** with its own Triton kernels (6.7× faster than its CPU), and Colab's x86 CPU | torch 2.14, CUDA 13.0, Triton 3.8, Python 3.13 |
 
 Different GPU architectures, both code paths, different torch, CUDA and Triton versions, and a
 different Python all produced the same archives byte for byte (logs: [A100](bench/portability/colab_a100_2026-12-26.json),
-[L4](bench/portability/colab_l4_2026-12-26.json), [T4](bench/portability/colab_t4_2026-12-26.json)).
+[L4](bench/portability/colab_l4_2026-12-26.json), T4: [PyTorch path](bench/portability/colab_t4_2026-12-26.json), [Triton kernels](bench/portability/colab_t4_level1_2026-12-27.json)).
 [`bench/colab_portable.ipynb`](bench/colab_portable.ipynb) runs the check on any machine; results from
 other hardware (H100, consumer GPUs, Apple, Arm) are very welcome as issues.
 Design notes: [`docs/PORTABILITY.md`](docs/PORTABILITY.md).
