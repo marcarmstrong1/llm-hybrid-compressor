@@ -317,9 +317,19 @@ Scope follows the 2026-12-25 decision (same-machine first). Cross-hardware deter
       v4 header, fingerprint refusal, KV fallback, hzip dispatch; RUN_GPU=1 adds GPU encode -> CPU decode).
 - [x] Fused kernels gated on compute capability 8.0+ (`model.kernels_supported`); older GPUs use the
       torch integer path (no graph).
-- [ ] Cross-machine validation: `bench/colab_portable.ipynb` (fixtures in `bench/fixtures/portable/`,
-      dry-run on this CPU: all bit-exact). Run on Colab T4 / L4 / A100. Also: Llama-1B fixtures (gated
-      model) and the bf16 negative control (needs a v3 fixture made on a GPU here).
+- [x] **First cross-machine validation (2026-12-26): Colab A100-SXM4-40GB (sm80, fused kernels on), torch
+      2.14.1+cu130, Triton 3.8.0, Python 3.13: ALL BIT-EXACT.** The 3 fixtures decode on the A100 and on
+      Colab's CPU, and re-encode to identical bytes on both. Log: `bench/portability/colab_a100_2026-12-26.json`.
+- [x] **Colab Tesla T4 (sm75, fused kernels off: torch integer path on a GPU), same software: ALL BIT-EXACT.**
+      Log: `bench/portability/colab_t4_2026-12-26.json`.
+- [x] **Colab NVIDIA L4 (sm89, fused kernels on), same software: ALL BIT-EXACT.**
+      Log: `bench/portability/colab_l4_2026-12-26.json`.
+- [ ] T4 / pre-sm80 GPU path is as slow as the CPU (news_2k decode 169 s vs CPU 175 s). Profile it (fp64
+      GEMMs/attention on a GPU with 1/32-rate fp64?); a Triton path without tl.dot int8, or int8 _int_mm
+      where the shape allows, would make older GPUs useful.
+- [ ] More cross-machine validation with `bench/colab_portable.ipynb` (A100, L4 and T4 are done, above):
+      H100 (sm90, wgmma), an Arm CPU, Apple silicon; Llama-1B fixtures (gated model); and the bf16
+      negative control (a v3 fixture made on a GPU here, expected to be refused elsewhere).
 - [x] GPU tests for the codec change: full suite 201 passed (RUN_GPU=1), portable suites 60 passed.
 - [ ] bf16 v3 fingerprint records revision "?" under transformers 5 (`config._commit_hash` is gone);
       use `portable.model.resolve_revision` there too (changes v3 fingerprints: old archives refused).

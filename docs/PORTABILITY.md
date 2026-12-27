@@ -4,7 +4,7 @@
 > `portable` preset writes container v4 archives from the all-integer model (spec `hzint-1`, Llama and
 > Qwen2 families) at bf16-level BPC. A GPU-made archive decodes on the CPU and the CPU re-encodes the
 > same bytes (tests). The fused GPU engine runs at about 21K tok/s (Llama-3.2-1B) and 34K tok/s
-> (Qwen2.5-0.5B) at B=256. Next: validation on other GPUs (`bench/colab_portable.ipynb`) and GEMM tuning.
+> (Qwen2.5-0.5B) at B=256. Validated bit-exact on Colab A100, L4 and T4 and their CPUs (see Cross-machine results).
 
 **Goal:** an `.hz` archive made on one machine decodes on any other supported machine. Today it
 decodes only on the same GPU model with the same software stack (`StackMismatchError` otherwise).
@@ -167,6 +167,24 @@ valid tables, CPU limb vs fp64, prefix consistency and GPU vs CPU (SmolLM2-135M)
 
 Unoptimized speed: about 800–1100 tok/s in full-sequence mode (no KV cache, no batching, fp64
 attention), against about 40K tok/s for the bf16 engine. The engine work is next.
+
+## Cross-machine results
+
+| date | hardware | software | fused kernels | result |
+|---|---|---|---|---|
+| 2026-12-26 | RTX 6000 Ada (sm89) <-> x86 CPU (this machine) | torch 2.16.0+cu132, Triton 3.9.0, Python 3.12 | yes | bit-exact both ways (tests) |
+| 2026-12-26 | Colab A100-SXM4-40GB (sm80) + Colab x86 CPU | torch 2.14.1+cu130, Triton 3.8.0, transformers 5.24.1, Python 3.13 | yes | **all bit-exact**: decode + re-encode of the 3 fixtures |
+| 2026-12-26 | Colab NVIDIA L4 (sm89) + Colab x86 CPU | same as the A100 run | yes | **all bit-exact** |
+| 2026-12-26 | Colab Tesla T4 (sm75) + Colab x86 CPU | same as the A100 run | no (torch integer path) | **all bit-exact** |
+
+The A100 run differs from the machine that made the fixtures in GPU architecture, torch, CUDA, Triton,
+transformers and Python, and it still produced identical bytes, which is what the integer design
+predicts. The T4 cannot run the fused kernels (sm80+), so it exercised the separate torch integer path
+on a GPU, and that matched too. The L4 shares the RTX 6000 Ada's architecture (sm89) but not its
+software stack, and also matched. Three GPU architectures, both code paths and two CPUs agree.
+
+On the T4 the GPU path is no faster than the CPU (news_2k: 169 s vs 175 s): without the fused kernels
+the torch path is not tuned for GPUs, and the T4's fp64 throughput is low.
 
 ## Container v4 (built 2026-12-26)
 

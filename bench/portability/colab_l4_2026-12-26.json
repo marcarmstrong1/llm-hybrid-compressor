@@ -1,0 +1,12 @@
+{
+ "note": "bench/colab_portable.ipynb on Google Colab, fixtures made on an RTX 6000 Ada (CPU, B=4) in this repo",
+ "result": "ALL BIT-EXACT",
+ "env": {"torch": "2.14.1+cu130", "transformers": "5.24.1", "cuda": "13.0", "python": "3.13.18", "cpu": "x86_64",
+         "triton": "3.8.0", "gpu": "NVIDIA L4", "capability": "8.9", "fused_kernels": true},
+ "spec_here": "Qwen/Qwen2.5-0.5B|060db6499f32faf8b98477b0a26969ef7d8b9987|hzint-1-w16|b81724d99f9f761f|dac6ae6d34cd019d|28",
+ "decode": {"cuda/news_2k": {"ok": true, "s": 2.4}, "cuda/unicode": {"ok": true, "s": 0.7},
+            "cuda/mixed": {"ok": true, "s": 1.0}, "cpu/news_2k": {"ok": true, "s": 96.1},
+            "cpu/unicode": {"ok": true, "s": 24.2}, "cpu/mixed": {"ok": true, "s": 32.7}},
+ "reencode": {"cuda/news_2k": {"identical": true, "bytes": 273}, "cuda/unicode": {"identical": true, "bytes": 64},
+              "cuda/mixed": {"identical": true, "bytes": 1025}, "cpu/unicode": {"identical": true, "bytes": 64}}
+}
