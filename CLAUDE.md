@@ -37,7 +37,10 @@ model, keeping BPC on *unseen* text close to the paper. See `tasks.md`.
   GEMMs via `torch._int_mm`, fp64 GEMMs with integer operands below 2^53, an mpmath exp2 table);
   `model.py` holds `IntLM`, an all-integer Llama/Qwen2 forward whose frequency tables are identical on
   every CPU and GPU; `engine.py` the lockstep `IntLockstep`; `kernels.py` the fused Triton integer
-  kernels (sm80+), each bit-exact against its torch reference. Never introduce a float op whose rounding matters there.
+  kernels, each bit-exact against its torch reference. `model.kernel_level`: 2 = all fused kernels
+  (sm80+), 1 = Triton without `tl.dot` plus `_int_mm` GEMMs (sm75, T4), 0 = torch reference (CPU).
+  Opt-in `carry=C` writes container v5 (stream-major waves, C uncoded context tokens per lane from
+  wave 1 on). Never introduce a float op whose rounding matters there.
   Every change must keep `tests/test_portable.py`, `tests/test_intops.py` and
   `tests/test_portable_codec.py` passing (GPU == CPU). Design: `docs/PORTABILITY.md`.
 - `llm_compressor/core.py`: `OptimizedLLMCompressor`. Loads the model, quantizes logits ("grid snap"), and

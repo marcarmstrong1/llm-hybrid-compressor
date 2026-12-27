@@ -121,3 +121,30 @@ def test_cuda_graph_engine_matches_reference_and_cpu(setup):
     words, _ = g.encode_wave(segs, 64)
     other = IntLockstep(MODEL, batch=4, device="cpu", max_seg_len=128)
     assert other.decode_wave(words, [len(s) for s in segs], 64) == segs
+
+
+@pytest.mark.skipif(os.environ.get("RUN_GPU") != "1", reason="set RUN_GPU=1")
+def test_kernel_level1_graph_engine_matches_reference_and_cpu(setup):
+    """Kernel level 1 (what sm75 GPUs such as the T4 run: Triton kernels without int8 tl.dot, torch
+    _int_mm GEMMs, CUDA-core attention, one CUDA graph), forced here on a newer GPU: equal to the CPU
+    reference per position, and its waves equal the level-2 engine's bytes and decode on the CPU."""
+    torch, _, cpu, ids = setup
+    from llm_compressor.portable.engine import IntLockstep
+    g = IntLockstep(MODEL, batch=4, device="cuda", max_seg_len=128)
+    g.lm.set_kernel_level(1)
+    g.use_graph = True
+    T = 30
+    full = cpu.freqs(cpu.forward_logits(ids[:, :T]))[0]
+    g._ensure_cache(T)
+    toks = ids[0, :T].cuda()
+    for t in range(T):
+        cdf = g.step_cdf(toks[t].repeat(4), t)
+        assert torch.equal((cdf[0, 1:] - cdf[0, :-1]).cpu(), full[t]), f"position {t}"
+    segs = [ids[0, :50].tolist(), ids[0, 50:70].tolist(), ids[0, 70:71].tolist()]
+    words, _ = g.encode_wave(segs, 64)
+    other = IntLockstep(MODEL, batch=4, device="cpu", max_seg_len=128)
+    assert other.decode_wave(words, [len(s) for s in segs], 64) == segs
+    g2 = IntLockstep(MODEL, batch=4, device="cuda", max_seg_len=128)
+    if g2.lm.kernel_level == 2:
+        w2, _ = g2.encode_wave(segs, 64)
+        assert np.array_equal(np.asarray(w2), np.asarray(words))

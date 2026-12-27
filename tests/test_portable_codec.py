@@ -56,6 +56,51 @@ def test_header_is_v4_and_module_decompress(codec):
     assert V2.decompress(blob, device="cpu") == data
 
 
+@pytest.fixture(scope="module")
+def codec_carry():
+    """Short segments so the test inputs need several waves (carry only acts from the second wave)."""
+    from llm_compressor.v2.codec import HybridV2
+    return HybridV2(model_id=MODEL, batch=4, portable=True, device="cpu", max_seg_len=256, seg_len=64,
+                    carry=32)
+
+
+@pytest.mark.parametrize("case", list(CASES))
+def test_carry_roundtrip(codec_carry, case):
+    data = CASES[case]
+    blob = codec_carry.compress(data)
+    assert codec_carry.decompress(blob) == data
+
+
+def test_carry_header_layout_and_gain(codec, codec_carry):
+    from llm_compressor.v2 import codec as V2
+    from llm_compressor.v2 import container as C
+    blob = codec_carry.compress(NEWS)
+    h, _ = V2.read_header(blob)
+    assert blob[2] == C.CARRY_VERSION and h["portable"] and h["carry"] == 32 and h["seg_len"] == 64
+    assert codec_carry.last_stats["waves"] >= 2
+    assert V2.decompress(blob, device="cpu") == NEWS       # module-level decode reads carry from the header
+    saved = codec_carry.carry
+    try:
+        codec_carry.carry = 0
+        plain = codec_carry.compress(NEWS)                   # same segments, no carry: version 4
+        assert plain[2] == C.PORTABLE_VERSION and codec_carry.decompress(plain) == NEWS
+    finally:
+        codec_carry.carry = saved
+    assert len(blob) < len(plain), (len(blob), len(plain))   # context helps
+
+
+def test_carry_layout_helpers():
+    from llm_compressor.v2 import container as C
+    assert C.segment_waves(10, 4, 0) == [[0, 1, 2, 3], [4, 5, 6, 7], [8, 9]]
+    assert C.segment_waves(10, 4, 8) == [[0, 3, 6, 9], [1, 4, 7], [2, 5, 8]]
+    assert C.segment_waves(3, 4, 8) == [[0, 1, 2]]          # one wave: same layout as without carry
+    assert C.segment_waves(0, 4, 8) == []
+    toks = {0: [1, 2], 1: [3, 4, 5], 2: [6]}
+    assert C.carry_prefix(toks.__getitem__, 2, 0, 4, 0) == [2, 3, 4, 5]
+    assert C.carry_prefix(toks.__getitem__, 2, 0, 7, 0) == [0, 0, 1, 2, 3, 4, 5]   # left-padded
+    assert C.carry_prefix(toks.__getitem__, 2, 1, 4, 0) == [0, 3, 4, 5]            # lane starts at 1
+
+
 def test_cpu_lane_trimming_is_exact(codec, monkeypatch):
     """The CPU runs only a wave's real lanes. That must give the bytes the full batch gives, both ways."""
     eng = codec.engine
@@ -111,6 +156,16 @@ def test_hzip_dispatch_cpu():
 
 
 @pytest.mark.skipif(not GPU, reason="set RUN_GPU=1")
+@pytest.mark.skipif(not GPU, reason="set RUN_GPU=1")
+def test_carry_gpu_encode_cpu_decode(codec_carry):
+    from llm_compressor.v2.codec import HybridV2
+    g = HybridV2(model_id=MODEL, batch=4, portable=True, device="cuda", max_seg_len=256, seg_len=64, carry=32)
+    for data in (NEWS, CASES["mixed"], CASES["unicode"]):
+        blob = g.compress(data)
+        assert codec_carry.decompress(blob) == data
+        assert codec_carry.compress(data) == blob
+
+
 def test_gpu_encode_cpu_decode(codec):
     from hzip.gpu import claim_idle_gpu
     claim_idle_gpu()

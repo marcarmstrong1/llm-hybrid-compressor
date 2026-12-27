@@ -32,9 +32,9 @@ def read_header(blob: bytes):
     if rd.take(2) != C.MAGIC:
         raise ValueError("not a Hybrid-LLM v2 archive")
     ver = rd.u8()
-    if ver not in (2, 3, C.PORTABLE_VERSION):
+    if ver not in (2, 3, C.PORTABLE_VERSION, C.CARRY_VERSION):
         raise ValueError(f"unsupported archive version {ver}")
-    h = {"version": ver, "portable": ver == C.PORTABLE_VERSION}
+    h = {"version": ver, "portable": ver in (C.PORTABLE_VERSION, C.CARRY_VERSION)}
     code = rd.varint()
     h["model"] = C.MODEL_REGISTRY[code] if code else rd.take(rd.varint()).decode()
     h["fingerprint"] = rd.u32()
@@ -44,6 +44,7 @@ def read_header(blob: bytes):
         h["cdf"] = {v: k for k, v in CDF_CODES.items()}[rd.u8()]
         h["attn_bucket"] = rd.varint()
     h["prec"], h["batch"], h["seg_len"] = rd.u8(), rd.varint(), rd.varint()
+    h["carry"] = rd.varint() if ver == C.CARRY_VERSION else 0
     h["flags"] = rd.u8() if ver >= 3 else 0
     return h, rd
 
@@ -77,15 +78,22 @@ def decompress(blob: bytes, device="cuda", allow_stack_mismatch=False, **kw) -> 
 class HybridV2:
     def __init__(self, model_id="meta-llama/Llama-3.1-8B-Instruct", batch=64, seg_len="auto",
                  max_seg_len=2048, prec=28, device="cuda", dtype=None, mode="eager", attn_bucket=0, cdf="torch",
-                 scout_block=2048, scout_lo=1.05, scout_hi=3.0, verify=False, portable=False, wbits=16):
+                 scout_block=2048, scout_lo=1.05, scout_hi=3.0, verify=False, portable=False, wbits=16,
+                 carry=0):
         """verify: decode every wave right after encoding it (about 2x compress time) and send any run
         that does not reproduce to zstd. Guards against a non-deterministic engine on this machine.
 
         portable: use the integer engine (``llm_compressor.portable``, container v4). Its archives decode
-        bit-exactly on any CPU or GPU; mode/cdf/attn_bucket/dtype do not apply."""
+        bit-exactly on any CPU or GPU; mode/cdf/attn_bucket/dtype do not apply.
+
+        carry: tokens of context carried into each segment from the same lane's previous segment
+        (portable only; container v5). Only inputs that need more than one wave benefit."""
         import torch
 
         self.portable = portable
+        if carry and not portable:
+            raise ValueError("carry is implemented for the portable engine only")
+        self.carry = int(carry)
         if portable:
             from ..portable.engine import IntLockstep
             self.engine = IntLockstep(model_id, batch=batch, device=device, wbits=wbits,
@@ -112,31 +120,44 @@ class HybridV2:
                 segs.append((r, i, min(seg_len, n - i)))
         return segs
 
+    def _prefixes(self, idx, w, n_segs, seg_toks, carry=None):
+        """Carry prefixes for the segments ``idx`` of wave w (None if this wave has none)."""
+        carry = self.carry if carry is None else carry
+        if not carry or w == 0:
+            return None
+        W = -(-n_segs // self.batch)
+        start = self.engine.start_id
+        return [C.carry_prefix(seg_toks, k, (k // W) * W, carry, start) for k in idx]
+
     def params(self):
         return {"model": self.model_id, "batch": self.batch, "seg_len": self.seg_len,
                 "max_seg_len": self.max_seg_len,
                 "prec": self.prec, "mode": self.engine.mode,
                 "attn_bucket": self.engine.attn_bucket, "cdf": self.engine.cdf, "verify": self.verify,
-                "portable": self.portable}
+                "portable": self.portable, "carry": self.carry}
 
     def _encode_llm(self, runs):
         """Encode all LLM runs. Returns (seg_len, waves, info_bits, failed run indices)."""
         eng = self.engine
         token_counts = [(i, len(r[2])) for i, r in enumerate(runs) if r[0] == LLM]
         n_tokens = sum(n for _, n in token_counts)
-        cap = min(self.max_seg_len, eng.max_seg_len or self.max_seg_len)
+        cap = min(self.max_seg_len, eng.max_seg_len or self.max_seg_len) - self.carry
         seg_len = (auto_seg_len(n_tokens, self.batch, hi=cap)
                    if self.seg_len == "auto" else int(self.seg_len))
+        assert seg_len + self.carry <= (eng.max_seg_len or seg_len + self.carry)
         segs = self._segments(token_counts, seg_len)
         B = self.batch
+        seg_toks = lambda k: runs[segs[k][0]][2][segs[k][1]:segs[k][1] + segs[k][2]]  # noqa: E731
         waves, info_bits, failed = [], 0.0, set()
-        for w in range(0, len(segs), B):
-            layout = segs[w:w + B]
-            toks = [runs[r][2][i:i + n] for r, i, n in layout]
+        for w, idx in enumerate(C.segment_waves(len(segs), B, self.carry)):
+            layout = [segs[k] for k in idx]
+            toks = [seg_toks(k) for k in idx]
+            prefix = self._prefixes(idx, w, len(segs), seg_toks)
+            kw = {"prefix": prefix} if prefix else {}
             if self.portable:
                 from ..portable.engine import KVRangeError
                 try:
-                    words, bits = eng.encode_wave(toks, seg_len)
+                    words, bits = eng.encode_wave(toks, seg_len, **kw)
                 except KVRangeError:  # outside the integer spec's range: these runs go to zstd
                     failed |= {r for r, _, _ in layout}
                     continue
@@ -144,7 +165,7 @@ class HybridV2:
                 words, bits = eng.encode_wave(toks, seg_len)
             if self.verify:
                 try:
-                    back = eng.decode_wave(words, [len(t) for t in toks], seg_len)
+                    back = eng.decode_wave(words, [len(t) for t in toks], seg_len, **kw)
                     failed |= {r for (r, _, _), a, b in zip(layout, toks, back) if a != b}
                 except IntegrityError:
                     failed |= {r for r, _, _ in layout}
@@ -177,7 +198,7 @@ class HybridV2:
                 runs[i] = (k, runs[i][1], payload)
 
         out = bytearray(C.MAGIC)
-        out.append(C.PORTABLE_VERSION if self.portable else C.VERSION)
+        out.append((C.CARRY_VERSION if self.carry else C.PORTABLE_VERSION) if self.portable else C.VERSION)
         code = C.MODEL_CODES.get(self.model_id, 0)
         put_varint(out, code)
         if code == 0:
@@ -194,6 +215,8 @@ class HybridV2:
         out.append(self.prec)
         put_varint(out, self.batch)
         put_varint(out, seg_len)
+        if self.portable and self.carry:
+            put_varint(out, self.carry)
         out.append(FLAG_VERIFIED if self.verify else 0)
         put_varint(out, len(runs))
         for kind, b, payload in runs:
@@ -270,20 +293,29 @@ class HybridV2:
             offset += n
         token_counts = [(i, r[1]) for i, r in enumerate(runs) if r[0] == LLM]
         segs = self._segments(token_counts, seg_len)
+        carry = h["carry"]
+        plan = C.segment_waves(len(segs), B, carry)
         n_waves = rd.varint()
-        ids = {i: [] for i, _ in token_counts}
-        for w in range(n_waves):
+        if n_waves != len(plan):
+            raise ValueError(f"archive has {n_waves} waves, layout needs {len(plan)}")
+        seg_out = [None] * len(segs)
+        for w, idx in enumerate(plan):
             n_words = rd.varint()
             words = np.frombuffer(rd.take(4 * n_words), dtype="<u4")
-            layout = segs[w * B:(w + 1) * B]
+            layout = [segs[k] for k in idx]
+            prefix = self._prefixes(idx, w, len(segs), lambda k: seg_out[k], carry)
+            kw = {"prefix": prefix} if prefix else {}
             try:
-                decoded = eng.decode_wave(words, [n for _, _, n in layout], seg_len)
+                decoded = eng.decode_wave(words, [n for _, _, n in layout], seg_len, **kw)
             except IntegrityError as e:
                 r, i, n = layout[e.lanes[0]]
                 raise IntegrityError(e.lanes, where=f"wave {w}, run {r} (bytes from {runs[r][4]}), "
                                                     f"tokens {i}..{i + n}") from None
-            for (r, _, _), toks in zip(layout, decoded):
-                ids[r].extend(toks)
+            for k, toks in zip(idx, decoded):
+                seg_out[k] = toks
+        ids = {i: [] for i, _ in token_counts}
+        for (r, _, _), toks in zip(segs, seg_out):   # segments are in run order
+            ids[r].extend(toks)
 
         import zstd
         out = bytearray()

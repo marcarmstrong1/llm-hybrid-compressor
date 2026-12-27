@@ -23,6 +23,11 @@ engine fields (no stack hash: it decodes on any CPU or GPU):
     model, fingerprint (crc32 of model id, revision, hzint spec + weight bits, intops table hash,
     RoPE table hash, prec), prec (1 byte), batch, seg_len, flags (1 byte), then runs and waves as above.
 
+Version 5 is version 4 with context carry: a varint ``carry`` (C > 0) follows seg_len. Segments are
+then laid out stream-major (``segment_waves``): lane j codes consecutive segments in successive waves,
+and from the second wave on each lane first runs the last C tokens of its earlier segments through the
+model as uncoded context. A carry of 0 is written as version 4.
+
 All LLM runs are tokenized separately, cut into segments of <= seg_len tokens, and the global segment
 list is coded in waves of `batch` segments. The decoder rebuilds the segment layout from the run token
 counts and (batch, seg_len), so the only per-wave cost is one varint.
@@ -49,7 +54,30 @@ class IntegrityError(ValueError):
 MAGIC = b"HZ"
 VERSION = 3
 PORTABLE_VERSION = 4
+CARRY_VERSION = 5   # portable + context carry
 RAW, ZSTD, LLM = 0, 1, 2
+
+
+def segment_waves(n_segs, batch, carry):
+    """Which global segments each wave codes, in lane order. carry == 0: consecutive groups of ``batch``.
+    carry > 0: stream-major, lane j codes segments j*W .. j*W+W-1, one per wave (W waves), so a lane's
+    previous segment is always one wave earlier. The active lanes of every wave are a prefix 0..n-1."""
+    if not carry:
+        return [list(range(w, min(w + batch, n_segs))) for w in range(0, n_segs, batch)]
+    W = -(-n_segs // batch)
+    lanes = -(-n_segs // W) if n_segs else 0
+    return [[j * W + w for j in range(lanes) if j * W + w < n_segs] for w in range(W)]
+
+
+def carry_prefix(seg_tokens, k, lane_first, C, start_id):
+    """The last C tokens of segments lane_first .. k-1 (a lane's earlier segments, in order), left-padded
+    with start_id when there are fewer. seg_tokens(i) gives segment i's token ids."""
+    out, i = [], k - 1
+    while len(out) < C and i >= lane_first:
+        out = list(seg_tokens(i)) + out
+        i -= 1
+    out = out[-C:]
+    return [start_id] * (C - len(out)) + out
 
 # Short codes for common models keep the header small (it matters for files of a few KB).
 # Append only; never renumber.

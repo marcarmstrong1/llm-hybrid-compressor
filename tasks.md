@@ -306,8 +306,51 @@ Scope follows the 2026-12-25 decision (same-machine first). Cross-hardware deter
       Llama-1B 20.0K / 12.1K / 9.75K -> 21.0K / 13.1K / 10.3K tok/s at t = 8 / 512 / 1016; Qwen-0.5B
       unchanged (±1%). The LM head is still ~4x its weight-read bound: split-K or a vocab-pruned head next.
 - [ ] Faster freqs_cdf (1.6 ms of the 11 ms Llama-1B step).
-- [ ] Portable peak memory: ~27 GB for Llama-1B at B=256 (`balanced` ~12 GB). Find what dominates
-      (int16 K/V + per-row shifts, int64 activations, the (B, V+1) int64 CDF).
+- [x] **Context carry across segments** (measured 2026-12-27, bf16 Llama-3.2-1B, 2048-token segments,
+      code length of segment k with the last C tokens of segment k-1 as uncoded context;
+      scratch `carry_probe.py`):
+
+      | C | enwik8 1 MB | arXiv Dec-2026 (1 MB) |
+      |---:|---:|---:|
+      | 0 (today) | 0.6953 | 0.9038 |
+      | 128 | -2.6% | -1.6% |
+      | 512 | -3.7% | -2.1% |
+      | 1024 | -4.4% | -2.3% |
+
+      Much more than the ~1% guessed earlier. The catch: the decoder only knows segment k-1 once it has
+      decoded it, so carry works across *waves*, not within one. Needs a stream-major layout (lane j
+      codes consecutive segments over successive waves) and an uncoded prefill of C tokens per segment
+      (both sides run the same prefill, so lockstep holds). Files that fit one wave (about B x seg_len
+      tokens, ~2 MB at B=256) get nothing unless they are split into more, shorter waves, which costs
+      speed. Format change (container version or flag + carry length).
+      **Built 2026-12-27 (portable only, opt-in `carry=C`): container v5** = v4 + a `carry` varint;
+      stream-major waves (`container.segment_waves`), C uncoded prefix steps per lane from wave 1 on
+      (`IntLockstep.encode_wave/decode_wave(prefix=)`); carry 0 still writes v4. Tests: carry round trips
+      (all CASES), v5 header, layout helpers, GPU encode -> CPU decode. Real codec, portable Llama-1B,
+      enwik8_10M, one idle RTX 6000 Ada (all round trips ok):
+
+      | max_seg_len | carry | seg_len | waves | bits/byte | compress KB/s |
+      |---:|---:|---:|---:|---:|---:|
+      | 2048 | 0 (today) | 2048 | 5 | 0.7722 | 29.8 |
+      | 2048 | 128 | 1920 | 6 | 0.7592 (-1.7%) | 25.3 (-15%) |
+      | 2048 | 512 | 1536 | 7 | 0.7599 (-1.6%) | 22.0 (-26%) |
+      | 2560 | 0 | 2560 | 5 | 0.7642 (-1.0%) | 22.4 (-25%) |
+      | 2560 | 128 | 2432 | 5 | 0.7547 (-2.3%) | 22.4 (-25%) |
+      | 2560 | 512 | 2048 | 5 | 0.7557 (-2.1%) | 23.2 (-22%) |
+
+      Gains are below the probe because wave 0 has no carry and the carry eats segment length. Best
+      trade: carry 128 at the normal cap. The prefix costs C sequential steps per wave; a batched
+      prefill would cut most of that cost.
+- [x] Portable peak memory: ~27 GB for Llama-1B at B=256, seg 2048 (`balanced` ~12 GB). Measured at load:
+      weights kept as **int64** next to their int8 limbs (~10 GB) and the embedding as int64 (2.1 GB);
+      K/V cache int16 is 8.6 GB (spec). Done (2026-12-27, CPU-verified, GPU measurement pending):
+      `IntWeight` stores int16/int8 only and on CUDA drops even that once the limbs exist (they are an
+      exact copy; `w` rebuilds); q/k/v and gate/up are row views of the merged weight
+      (`IntWeight.view`); the embedding is int32 when it fits. Fixtures still decode and re-encode
+      byte-identical on the CPU. **Measured (GPU): model 12.0 -> 3.5 GB after load; portable end to
+      end on arXiv peak 27.2 -> 16.2 GB, same archive size (160,821 bytes).** What is left is the K/V
+      cache (int16 + int8 shifts, 17 GB at B=256 and seg 2048; less at the auto seg length): it is the
+      spec, so a smaller batch or segment is the only lever there. Portable GPU suites (with carry and level 1): 71 passed.
 - [x] Portable end to end (hzip, one RTX 6000 Ada, before GEMM tuning): arXiv Dec-2026 0.930 bits/byte
       (= balanced), 52 / 51 KB/s compress / decompress; news_2025 0.829. CPU lanes trimmed to the real
       segments (bit-identical; 300-byte CPU compress 284 s -> 1.5 s).
@@ -324,6 +367,17 @@ Scope follows the 2026-12-25 decision (same-machine first). Cross-hardware deter
       Log: `bench/portability/colab_t4_2026-12-26.json`.
 - [x] **Colab NVIDIA L4 (sm89, fused kernels on), same software: ALL BIT-EXACT.**
       Log: `bench/portability/colab_l4_2026-12-26.json`.
+- [ ] Kernel level 1 for sm75 (T4), built 2026-12-27, GPU test passed on sm89 (forced level 1): the Triton kernels without
+      int8 `tl.dot` (rmsnorm, RoPE + cache write, SiLU, CUDA-core attention `impl="simt"`, freqs_cdf)
+      plus torch `_int_mm` limb GEMMs, all in one CUDA graph (`model.kernel_level`, `set_kernel_level`;
+      test `test_kernel_level1_graph_engine_matches_reference_and_cpu` forces level 1 on sm80+).
+      Why: the torch path issues ~6000 tiny ops per step (CPU profile: 197 ms/step at B=4, only ~25%
+      in GEMMs), so on a GPU it is launch-bound. Validate on Colab T4 (notebook now reports kernel_level).
+- [ ] CPU speed (not scheduled): B=4 ~200 ms/step, B=32 ~760 ms/step (~42 tok/s), B=128 ~2.8 s/step (~45
+      tok/s: throughput plateaus, so batching does not rescue it; freqs 750 ms, _qlinear 820 ms at B=128). At B=32 `freqs` is
+      206 ms (~30 int64 passes over B x V) and `_qlinear` 325 ms (fp64 GEMMs read 8 bytes/weight). CPU
+      `torch._int_mm` is exact but not faster at small M. A fused CPU freqs/epilogue (C++ or a CPU
+      Triton backend; integer ops are exact under any fusion) is the obvious lever.
 - [ ] T4 / pre-sm80 GPU path is as slow as the CPU (news_2k decode 169 s vs CPU 175 s). Profile it (fp64
       GEMMs/attention on a GPU with 1/32-rate fp64?); a Triton path without tl.dot int8, or int8 _int_mm
       where the shape allows, would make older GPUs useful.

@@ -42,7 +42,7 @@ class IntLockstep:
         self._graph = None
         # check mode asserts on device values, which a graph cannot do; the graph needs the fused kernels
         # (the torch decode path takes the attention length from a host int)
-        self.use_graph = not check and self.lm.use_kernels
+        self.use_graph = not check and self.lm.use_triton
 
     @property
     def max_seg_len(self):
@@ -82,11 +82,11 @@ class IntLockstep:
 
     def _step_eager(self, inp, pos, t=None):
         lm, B = self.lm, inp.shape[0]
-        h = lm.emb[inp]
+        h = lm.emb[inp].long()
         for ly, cache in zip(lm.layers, self._cache):
             h = lm.layer(h, ly, B, 1, pos, cache=cache, t0=t)
         logits = lm.head_logits(h, B, 1)[:, 0]
-        if self.device.type == "cuda" and lm.use_kernels and not lm.check:
+        if self.device.type == "cuda" and lm.use_triton and not lm.check:
             from .kernels import freqs_cdf
             from .model import F_H
             return freqs_cdf(logits, lm.l2e, 32 << F_H, self.prec)
@@ -125,13 +125,25 @@ class IntLockstep:
             raise KVRangeError("K/V value outside the hzint cache range (shift > KV_SHIFT_MAX)")
 
     # ------------------------------------------------------------------ waves (as LockstepLM)
+    def _prefix_tensor(self, prefix, n, B):
+        """(B, C) int64 device tensor of uncoded context tokens (C may be 0); lanes >= n get start ids."""
+        C = len(prefix[0]) if prefix else 0
+        assert not prefix or (len(prefix) == n and all(len(p) == C for p in prefix))
+        pre = torch.full((B, C), self.start_id, dtype=torch.int64)
+        for j, p in enumerate(prefix or []):
+            pre[j] = torch.tensor(p, dtype=torch.int64)
+        return pre.to(self.device), C
+
     @torch.inference_mode()
-    def encode_wave(self, segs, seg_len):
+    def encode_wave(self, segs, seg_len, prefix=None):
+        """Code n segments in lockstep. prefix: optional n lists of C context tokens each, run through the
+        model (positions 0..C-1) but not coded; the segments then sit at positions C.."""
         n = len(segs)
         assert 0 < n <= self.batch and all(0 < len(s) <= seg_len for s in segs)
         B = self._lanes(n)
         T = max(len(s) for s in segs)
-        self._ensure_cache(seg_len, B)
+        pre, C = self._prefix_tensor(prefix, n, B)
+        self._ensure_cache(C + seg_len, B)
         toks = torch.full((B, T), self.start_id, dtype=torch.int64)
         for j, s in enumerate(segs):
             toks[j, :len(s)] = torch.tensor(s, dtype=torch.int64)
@@ -140,9 +152,12 @@ class IntLockstep:
         F = torch.empty((T, B), dtype=torch.int64, device=self.device)
         inp = torch.full((B,), self.start_id, dtype=torch.int64, device=self.device)
         self.lm.kv_flag.zero_()
+        for t in range(C):
+            self.step_cdf(inp, t)
+            inp = pre[:, t]
         for t in range(T):
             tgt = toks[:, t]
-            cdf = self.step_cdf(inp, t)
+            cdf = self.step_cdf(inp, C + t)
             s = cdf.gather(1, tgt[:, None])[:, 0]
             S[t] = s
             F[t] = cdf.gather(1, tgt[:, None] + 1)[:, 0] - s
@@ -155,12 +170,13 @@ class IntLockstep:
         return rans.encode(S, F, lengths, self.prec), info_bits
 
     @torch.inference_mode()
-    def decode_wave(self, words, lengths, seg_len):
+    def decode_wave(self, words, lengths, seg_len, prefix=None):
         n = len(lengths)
         assert 0 < n <= self.batch
         B = self._lanes(n)
         T = max(lengths)
-        self._ensure_cache(seg_len, B)
+        pre, C = self._prefix_tensor(prefix, n, B)
+        self._ensure_cache(C + seg_len, B)
         lens = torch.zeros(B, dtype=torch.int64, device=self.device)
         lens[:n] = torch.tensor(lengths, dtype=torch.int64)
         active = torch.arange(T, device=self.device)[:, None] < lens[None, :]
@@ -169,8 +185,11 @@ class IntLockstep:
         inp = torch.full((B,), self.start_id, dtype=torch.int64, device=self.device)
         start = torch.tensor(self.start_id, dtype=torch.int64, device=self.device)
         self.lm.kv_flag.zero_()
+        for t in range(C):
+            self.step_cdf(inp, t)
+            inp = pre[:, t]
         for t in range(T):
-            sym = dec.step(self.step_cdf(inp, t), active[t])
+            sym = dec.step(self.step_cdf(inp, C + t), active[t])
             out[t] = sym
             inp = torch.where(active[t], sym, start)
         self._check_kv_range()

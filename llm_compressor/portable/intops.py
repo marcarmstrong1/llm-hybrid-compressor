@@ -104,34 +104,71 @@ def _int_mm(a, bt):
 
 
 class IntWeight:
-    """An integer weight matrix (out, in) with |w| < 2^(bits-1), stored for both backends."""
+    """An integer weight matrix (out, in) with |w| < 2^(bits-1), stored for both backends.
+
+    Storage is compact and exact: int16 (int8 for bits <= 8), never int64. On CUDA, once the int8 limbs
+    the kernels read have been built, the compact copy is dropped as well (the limbs represent it exactly
+    and ``w`` rebuilds it on demand). ``view`` gives a row slice that shares its parent's storage."""
 
     def __init__(self, w, bits):
-        assert w.dtype == torch.int64 and w.abs().max() <= (127 if bits <= 8 else Q16_MAX)
+        assert not w.dtype.is_floating_point and w.abs().max() <= (127 if bits <= 8 else Q16_MAX)
         self.bits, self.shape = bits, tuple(w.shape)
-        self.w = w
+        self._w = w.to(torch.int8 if bits <= 8 else torch.int16).contiguous()
         self._limbs = None
         self._f64 = None
+        self._parent = None
 
-    def to(self, device):
-        out = IntWeight.__new__(IntWeight)
-        out.bits, out.shape, out.w = self.bits, self.shape, self.w.to(device)
-        out._limbs = out._f64 = None
+    @classmethod
+    def view(cls, parent, o, k):
+        """Rows [o, o + k) of ``parent``, sharing its storage, limbs and fp64 copy."""
+        out = cls.__new__(cls)
+        out.bits, out.shape = parent.bits, (k, parent.shape[1])
+        out._w = out._limbs = out._f64 = None
+        out._parent, out._rows = parent, (o, o + k)
         return out
 
+    def to(self, device):
+        assert self._parent is None, "move the parent weight, not a view"
+        out = IntWeight.__new__(IntWeight)
+        out.bits, out.shape, out._w = self.bits, self.shape, self._compact().to(device)
+        out._limbs = out._f64 = out._parent = None
+        return out
+
+    def _compact(self):
+        if self._w is not None:
+            return self._w
+        (hi, _), *rest = self._limbs            # rebuild from the limbs (exact)
+        return hi.to(torch.int16) if not rest else (hi.to(torch.int16) << 8) + rest[0][0].to(torch.int16)
+
+    @property
+    def w(self):
+        """The weights as int64 (a new tensor, or a view for a row slice)."""
+        if self._parent is not None:
+            a, b = self._rows
+            return self._parent.w[a:b]
+        return self._compact().long()
+
     def limbs(self):
+        if self._parent is not None:
+            a, b = self._rows
+            return [(l[a:b], s) for l, s in self._parent.limbs()]
         if self._limbs is None:
-            wt = self.w  # (out, in), contiguous: _int_mm passes it column-major
+            wt = self._compact()  # (out, in), contiguous: _int_mm passes it column-major
             if self.bits <= 8:
                 self._limbs = [(wt.to(torch.int8).contiguous(), 0)]
             else:
-                hi, lo = _limbs8(wt)
+                hi, lo = _limbs8(wt)              # exact in int16 (|w| + 128 <= 32767)
                 self._limbs = [(hi.contiguous(), 8), (lo.contiguous(), 0)]
+            if wt.is_cuda:
+                self._w = None                    # the limbs are an exact copy
         return self._limbs
 
     def f64(self):
+        if self._parent is not None:
+            a, b = self._rows
+            return self._parent.f64()[:, a:b]
         if self._f64 is None:
-            self._f64 = self.w.t().double().contiguous()
+            self._f64 = self._compact().t().double().contiguous()
         return self._f64
 
 

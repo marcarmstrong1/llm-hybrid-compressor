@@ -108,7 +108,8 @@ def test_attn_decode_kernel_matches_reference(R, KVH, L, impl):
 def _intlm_stub(**kw):
     from llm_compressor.portable import model as M
     lm = object.__new__(M.IntLM)
-    lm.backend, lm.check, lm.use_kernels, lm.l2e = "fp64", True, False, I.log2e_q30()
+    lm.backend, lm.check, lm.l2e = "fp64", True, I.log2e_q30()
+    lm.set_kernel_level(0)
     for k, v in kw.items():
         setattr(lm, k, v)
     return lm

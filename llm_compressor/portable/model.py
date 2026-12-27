@@ -81,33 +81,41 @@ def resolve_revision(model_id):
     return "?"
 
 
-def kernels_supported(device):
-    """The fused Triton kernels need CUDA, Triton and int8 tensor-core dot (compute capability 8.0+).
-    Without them the torch integer path runs: same bits, slower."""
+def kernel_level(device):
+    """Which Triton integer kernels a device runs (every level gives the same bits):
+
+    2: all of them, including the int8 tensor-core GEMM and attention (compute capability 8.0+);
+    1: the kernels without int8 ``tl.dot`` (rmsnorm, RoPE + cache write, SiLU, CUDA-core attention,
+       the frequency table), with torch ``_int_mm`` limb GEMMs; the step is still one CUDA graph (7.5+);
+    0: the plain torch integer path (CPU, or no Triton)."""
     device = torch.device(device)
     if device.type != "cuda":
-        return False
+        return 0
     try:
         import triton  # noqa: F401
     except ImportError:
-        return False
-    return torch.cuda.get_device_capability(device) >= (8, 0)
+        return 0
+    cap = torch.cuda.get_device_capability(device)
+    return 2 if cap >= (8, 0) else 1 if cap >= (7, 5) else 0
+
+
+def kernels_supported(device):
+    """True if the full fused kernel set (level 2) runs on ``device``."""
+    return kernel_level(device) == 2
 
 
 def _merge(ly, names, wbits):
     """Concatenate linears along the output axis (each output column is independent, so the merged
     GEMM equals the separate ones) and turn the parts into views of the merged weight."""
     parts = [ly[n] for n in names]
-    W = I.IntWeight(torch.cat([p["W"].w for p in parts]), wbits)
+    W = I.IntWeight(torch.cat([p["W"]._compact() for p in parts]), wbits)
     bs = [p["b"] for p in parts]
     merged = {"W": W, "m": torch.cat([p["m"] for p in parts]), "ke": torch.cat([p["ke"] for p in parts]),
               "b": torch.cat(bs) if bs[0] is not None else None}
     o = 0
     for n, p in zip(names, parts):
         k = p["W"].shape[0]
-        v = I.IntWeight.__new__(I.IntWeight)
-        v.bits, v.shape, v.w, v._limbs, v._f64 = wbits, p["W"].shape, W.w[o:o + k], None, None
-        p["W"] = v
+        p["W"] = I.IntWeight.view(W, o, k)
         o += k
     return merged
 
@@ -224,7 +232,10 @@ class IntLM:
             Fg = 14 - int(ex)                                  # so |g_q| < 2^14
             return to_fixed(g, Fg).to(dev), Fg
 
-        self.emb = to_fixed(sd["model.embed_tokens.weight"], F_H).to(dev)
+        emb = to_fixed(sd["model.embed_tokens.weight"], F_H)
+        if emb.abs().max() < (1 << 31):    # int32 holds it exactly (half the memory); gathers widen to int64
+            emb = emb.to(torch.int32)
+        self.emb = emb.to(dev)
         head = "lm_head.weight" if "lm_head.weight" in sd and not cfg.tie_word_embeddings else "model.embed_tokens.weight"
         self.head = lin(head[:-len(".weight")])
         self.layers = []
@@ -255,7 +266,13 @@ class IntLM:
         self.attn_lim_base = I.ceil_sqrt_int(576 * self.d)  # ceil(24 sqrt(d)): natural-units clamp of 24
         self.V = cfg.vocab_size
         self.spec = f"{SPEC}-w{wbits}"
-        self.use_kernels = kernels_supported(self.device)  # Triton int8 tl.dot: sm80+; else the torch path
+        self.set_kernel_level(kernel_level(self.device))
+
+    def set_kernel_level(self, level):
+        """use_kernels: int8 tensor-core kernels (level 2); use_triton: the other fused kernels (>= 1)."""
+        self.kernel_level = level
+        self.use_kernels = level >= 2
+        self.use_triton = level >= 1
 
     # --- building blocks ---------------------------------------------------------------------
 
@@ -342,20 +359,31 @@ class IntLM:
                         self.cl, self.attn_lim_base)
         return o.view(B, 1, H * d)
 
+    def _lin_fused(self, x, p, res=None):
+        """Level 2: the tensor-core limb GEMM kernel. Level 1: the torch reference (``_int_mm`` limbs)."""
+        if self.use_kernels:
+            from .kernels import limb_linear
+            return limb_linear(x, F_H, p, F_H, res=res)
+        q, r = I.quant_po2(x)
+        y = self._linear(q, F_H - r, p)
+        return y if res is None else res + y
+
     def layer_fused(self, h, ly, B, pos, cache):
-        """CUDA decode step (T == 1) with the fused Triton kernels; equal to ``layer`` (tested)."""
+        """CUDA decode step (T == 1) with the fused Triton kernels; equal to ``layer`` (tested).
+        Graph-capturable: the attention length comes from ``pos`` on the device."""
         from . import kernels as K
         H, KVH, d = self.H, self.KVH, self.d
         a = K.rmsnorm(h, ly["in_norm"], self.eps60)
-        qkv = K.limb_linear(a, F_H, ly["qkv"], F_H)
+        qkv = self._lin_fused(a, ly["qkv"])
         qq, rq = K.rope_quant_cache(qkv, self.cos, self.sin, pos, cache, H, KVH, d, self.kv_flag)
         rep = H // KVH
         o = K.attn_decode(qq.view(B, KVH, rep, d), rq.view(B, KVH, rep, 1), cache["kq"], cache["rk"],
-                          cache["vq"], cache["rv"], pos[-1:] + 1, self.cl, self.attn_lim_base)
-        h = K.limb_linear(o.view(B, H * d), F_H, ly["o"], F_H, res=h)
+                          cache["vq"], cache["rv"], pos[-1:] + 1, self.cl, self.attn_lim_base,
+                          impl="tc" if self.use_kernels else "simt")
+        h = self._lin_fused(o.view(B, H * d), ly["o"], res=h)
         a = K.rmsnorm(h, ly["post_norm"], self.eps60)
-        gu = K.limb_linear(a, F_H, ly["gu"], F_H)
-        return K.limb_linear(K.silu_mul(gu, gu.shape[1] // 2, self.l2e), F_H, ly["down"], F_H, res=h)
+        gu = self._lin_fused(a, ly["gu"])
+        return self._lin_fused(K.silu_mul(gu, gu.shape[1] // 2, self.l2e), ly["down"], res=h)
 
     def layer(self, h, ly, B, T, pos, cache=None, t0=None):
         """One decoder layer. h: (B*T, D) at F_H; pos: (T,) device positions.
@@ -364,7 +392,7 @@ class IntLM:
         a full causal sequence. With a cache and T == 1 on CUDA the step is graph-capturable: the
         attention length comes from ``pos`` on the device. Otherwise ``t0`` (python int) gives the
         first position."""
-        if cache is not None and T == 1 and h.device.type == "cuda" and self.use_kernels and not self.check:
+        if cache is not None and T == 1 and h.device.type == "cuda" and self.use_triton and not self.check:
             return self.layer_fused(h, ly, B, pos, cache)
         H, KVH, d = self.H, self.KVH, self.d
         a = self._rmsnorm(h, ly["in_norm"])
@@ -396,7 +424,7 @@ class IntLM:
         return h + self._qlinear(self._silu_mul(g, u), F_H, ly["down"])
 
     def head_logits(self, h, B, T):
-        if h.is_cuda and self.use_kernels and not self.check:
+        if h.is_cuda and self.use_triton and not self.check:
             from .kernels import rmsnorm
             a = rmsnorm(h, self.final_norm, self.eps60)
             return self._qlinear(a, F_H, self.head).view(B, T, -1)
@@ -411,7 +439,7 @@ class IntLM:
         B, T = tokens.shape
         tokens = tokens.to(self.device)
         pos = torch.arange(T, device=self.device)
-        h = self.emb[tokens].reshape(B * T, -1)
+        h = self.emb[tokens].long().reshape(B * T, -1)
         for ly in self.layers:
             h = self.layer(h, ly, B, T, pos)
         return self.head_logits(h, B, T)

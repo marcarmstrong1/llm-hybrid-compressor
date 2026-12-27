@@ -65,7 +65,7 @@ assert hzip.decompress(blob) == data    # the archive records its settings; no o
 | `fast` | Qwen2.5-0.5B | ~5 GB | 0.99 bits/byte | ~140 KB/s | same GPU model and software stack |
 | `balanced` (default) | Llama-3.2-1B | ~12 GB | 0.93 bits/byte | ~85 KB/s | same GPU model and software stack |
 | `max` | Llama-3.1-8B | ~31 GB | 0.80 bits/byte | ~7 KB/s | same GPU model and software stack |
-| `portable` | Llama-3.2-1B, integer | ~27 GB | 0.93 bits/byte | ~50 KB/s | **any GPU or CPU** |
+| `portable` | Llama-3.2-1B, integer | ~16 GB | 0.93 bits/byte | ~50 KB/s | **any GPU or CPU** |
 
 - **Text you'll read back on the same setup** (logs, corpora, backups): `balanced`.
 - **Archives that must outlive the machine, or that you share**: `portable`. It compresses as well as

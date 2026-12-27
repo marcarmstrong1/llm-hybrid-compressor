@@ -202,6 +202,35 @@ the torch integer path, which gives the same bits. Fixtures for the cross-machin
 `bench/make_portable_fixtures.py` -> `bench/fixtures/portable/` (Qwen2.5-0.5B, not gated, B=4; made on
 the CPU, since portable archives are the same bytes on every device).
 
+## Kernel levels (2026-12-27)
+
+`model.kernel_level(device)` picks the code path; all three give the same bits.
+
+| level | devices | path |
+|---:|---|---|
+| 2 | sm80+ (A100, L4, Ada, H100) | all fused Triton kernels, incl. the int8 `tl.dot` limb GEMM and tensor-core attention, one CUDA graph |
+| 1 | sm75-79 (T4) | Triton kernels without `tl.dot` (rmsnorm, RoPE + cache write, SiLU, CUDA-core attention, freqs_cdf), torch `_int_mm` limb GEMMs, one CUDA graph |
+| 0 | CPU, or no Triton | the torch integer reference |
+
+Level 1 exists because the level-0 path issues ~6000 small ops per step and is launch-bound on a GPU
+(T4: 169 s vs 175 s on its CPU). It is tested on sm89 by forcing level 1; it has not yet run on a real sm75.
+
+## Memory (2026-12-27)
+
+`IntWeight` keeps int8/int16 weights only, and on CUDA drops them once the int8 limbs exist (an exact
+copy); merged q/k/v and gate/up are row views; the embedding is int32. Llama-3.2-1B: model 12.0 -> 3.5 GB
+after load, portable end to end on arXiv peak 27.2 -> 16.2 GB, same archive bytes. The int16 K/V cache
+(~17 GB at B=256, seg 2048) is the spec; a smaller batch or segment is the lever there.
+
+## Container v5: context carry (2026-12-27)
+
+v4 plus a `carry` varint C after seg_len (carry 0 writes v4). Segments are laid out stream-major: with
+W waves, lane j codes segments j·W .. j·W+W-1, one per wave. From wave 1 on, each lane first runs the last
+C tokens of its earlier segments as uncoded context (positions 0..C-1, left-padded with the start token)
+and codes its segment at positions C onward. The decoder has decoded those tokens in the previous wave,
+so both sides run the same steps. Opt-in (`HybridV2(portable=True, carry=C)`); measured on enwik8_10M,
+carry 128 gives -1.7% bits/byte for -15% speed (table in `tasks.md`).
+
 ## Validation hardware
 
 Colab is available (user, 2026-12-26). It offers T4 (sm75, Turing: no bf16, has int8 tensor

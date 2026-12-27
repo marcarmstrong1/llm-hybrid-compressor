@@ -70,6 +70,8 @@ def get_codec(preset=DEFAULT, **overrides):
     for k in ("max_seg_len", "seg_len"):
         if k in cfg:
             setattr(codec, k, cfg[k])
+    if preset is not None or "carry" in cfg:   # compress settings (decoding reads carry from the header)
+        codec.carry = int(cfg.get("carry", 0))
     return codec
 
 
