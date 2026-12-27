@@ -15,6 +15,7 @@ POINTS = [
     ("hzip max (Llama-3.1-8B)", "hzip", 6.8, 0.800, 0, -14, "middle"),
     ("hzip balanced (Llama-3.2-1B)", "hzip", 81, 0.930, 0, -14, "middle"),
     ("hzip fast (Qwen2.5-0.5B)", "hzip", 139, 0.994, 12, 4, "start"),
+    ("hzip portable (integer, any CPU/GPU)", "hzip", 51, 0.930, -12, 16, "end"),
     ("ts_zip (RWKV-169M)", "llm", 604, 1.185, 12, 4, "start"),
     ("paper v1 (32 KB slice)", "llm", 0.187, 0.967, 12, 4, "start"),
     ("brotli -11", "classic", 630, 2.340, -12, 4, "end"),
@@ -72,7 +73,7 @@ def render(theme):
     o.append(f'<text transform="translate(20,{(T + H - B) / 2:.0f}) rotate(-90)" font-size="12" '
              f'fill="{c["ink2"]}" text-anchor="middle">bits per byte (lower is better ↑)</text>')
     # hzip frontier line (connect presets)
-    hz = sorted([p for p in POINTS if p[1] == "hzip"], key=lambda p: p[2])
+    hz = sorted([p for p in POINTS if p[1] == "hzip" and "portable" not in p[0]], key=lambda p: p[2])
     path = " ".join(f'{"M" if i == 0 else "L"}{sx(p[2]):.1f},{sy(p[3]):.1f}' for i, p in enumerate(hz))
     o.append(f'<path d="{path}" fill="none" stroke="{c["hzip"]}" stroke-width="2" stroke-opacity="0.5"/>')
     # points: 2px surface ring, >= 8px marker

@@ -5,8 +5,8 @@ Measured on an RTX 6000 Ada (bench/pareto.py, full arXiv Dec-2026 abstracts, 1.3
     fast      Qwen2.5-0.5B, B=256   0.99 BPC   ~140 KB/s
     balanced  Llama-3.2-1B, B=256   0.93 BPC   ~85 KB/s
     max       Llama-3.1-8B, B=64    0.80 BPC   ~7 KB/s
-    portable  Llama-3.2-1B, B=256, integer engine (container v4): bf16-level BPC, and the archive decodes
-              bit-exactly on any CPU or GPU, not only on the machine that made it
+    portable  Llama-3.2-1B, B=256   0.93 BPC   ~50 KB/s   integer engine (container v4): the archive
+              decodes bit-exactly on any CPU or GPU, not only on the machine that made it
 """
 ENGINE = dict(mode="graph", cdf="triton", attn_bucket=128)
 
@@ -22,5 +22,5 @@ DESCRIPTIONS = {
     "fast": "Qwen2.5-0.5B, batch 256: ~140 KB/s, ~1.0 BPC on unseen text",
     "balanced": "Llama-3.2-1B, batch 256: ~85 KB/s, ~0.93 BPC on unseen text",
     "max": "Llama-3.1-8B, batch 64: ~7 KB/s, ~0.80 BPC on unseen text (needs ~31 GB VRAM)",
-    "portable": "Llama-3.2-1B integer engine, batch 256: ~0.91 BPC; decodes on any CPU or GPU",
+    "portable": "Llama-3.2-1B integer engine, batch 256: ~50 KB/s, ~0.93 BPC; decodes on any CPU or GPU",
 }

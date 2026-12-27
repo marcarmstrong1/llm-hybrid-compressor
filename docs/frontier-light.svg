@@ -37,6 +37,8 @@
 <text x="518.9" y="108.1" font-size="12" fill="#191919" text-anchor="middle">hzip balanced (Llama-3.2-1B)</text>
 <circle cx="554.5" cy="133.3" r="6" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>hzip fast (Qwen2.5-0.5B): 0.994 bits/byte, 139 KB/s</title></circle>
 <text x="566.5" y="137.3" font-size="12" fill="#191919" text-anchor="start">hzip fast (Qwen2.5-0.5B)</text>
+<circle cx="488.5" cy="122.1" r="6" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>hzip portable (integer, any CPU/GPU): 0.930 bits/byte, 51 KB/s</title></circle>
+<text x="476.5" y="138.1" font-size="12" fill="#191919" text-anchor="end">hzip portable (integer, any CPU/GPU)</text>
 <circle cx="651.2" cy="167.0" r="6" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>ts_zip (RWKV-169M): 1.185 bits/byte, 604 KB/s</title></circle>
 <text x="663.2" y="171.0" font-size="12" fill="#191919" text-anchor="start">ts_zip (RWKV-169M)</text>
 <circle cx="119.2" cy="128.6" r="6" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>paper v1 (32 KB slice): 0.967 bits/byte, 0.187 KB/s</title></circle>

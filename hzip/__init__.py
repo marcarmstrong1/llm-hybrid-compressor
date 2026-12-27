@@ -21,6 +21,7 @@ __all__ = ["compress", "decompress", "compress_file", "decompress_file", "PRESET
 
 _CODECS = {}
 _DECODE_OVERRIDES = {}  # e.g. {"device": "cpu"} to force CPU decoding of portable archives (tests, CLI)
+_CPU_FALLBACK = []  # non-empty once a portable codec fell back to the CPU in this process
 
 
 def _quiet():
@@ -46,6 +47,8 @@ def get_codec(preset=DEFAULT, **overrides):
     from .gpu import NoIdleGPU, claim_idle_gpu
     _quiet()
     cfg = dict(PRESETS[preset], **overrides) if preset else dict(overrides)
+    if cfg.get("portable") and _CPU_FALLBACK and "device" not in cfg:
+        cfg["device"] = "cpu"  # already fell back once in this process: don't re-probe per frame
     if cfg.get("device") != "cpu":
         try:
             claim_idle_gpu()
@@ -55,6 +58,7 @@ def get_codec(preset=DEFAULT, **overrides):
             import sys
             print("hzip: no idle GPU; running the portable engine on the CPU (slow)", file=sys.stderr)
             cfg["device"] = "cpu"
+            _CPU_FALLBACK.append(True)
     key = _decode_key(cfg)
     if key not in _CODECS:
         _CODECS.clear()  # one model resident at a time

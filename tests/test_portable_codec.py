@@ -56,6 +56,20 @@ def test_header_is_v4_and_module_decompress(codec):
     assert V2.decompress(blob, device="cpu") == data
 
 
+def test_cpu_lane_trimming_is_exact(codec, monkeypatch):
+    """The CPU runs only a wave's real lanes. That must give the bytes the full batch gives, both ways."""
+    eng = codec.engine
+    data = NEWS[:700]                       # fewer segments than lanes
+    trimmed = codec.compress(data)
+    monkeypatch.setattr(eng, "_lanes", lambda n: eng.batch)
+    full = codec.compress(data)
+    assert full == trimmed
+    assert codec.decompress(trimmed) == data  # full-batch decode of a trimmed encode
+    monkeypatch.undo()
+    assert codec.decompress(full) == data
+    eng._cache = None
+
+
 def test_fingerprint_mismatch_refused(codec):
     blob = bytearray(codec.compress(NEWS))
     # the fingerprint follows magic, version and the 1-byte registry code

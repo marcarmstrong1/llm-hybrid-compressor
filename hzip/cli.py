@@ -108,7 +108,10 @@ def _describe_blob(blob, check_stack):
     h, rd = read_header(blob)
     parts = [f"container v{h['version']}", f"model {h['model']}", f"batch {h['batch']}",
              f"seg_len {h['seg_len']}", f"prec {h['prec']}"]
-    if h["version"] >= 3:
+    if h.get("portable"):
+        parts += [f"portable integer engine, fingerprint {h['fingerprint']:08x}",
+                  "verified" if h["flags"] & FLAG_VERIFIED else "not verified"]
+    elif h["version"] >= 3:
         parts += [f"engine {h['family']}/{h['cdf']}/bucket{h['attn_bucket']}",
                   "verified" if h["flags"] & FLAG_VERIFIED else "not verified",
                   f"stack {h['stack_hash']:08x}"]

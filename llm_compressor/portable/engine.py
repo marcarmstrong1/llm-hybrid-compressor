@@ -55,8 +55,14 @@ class IntLockstep:
         return self.tokenizer.decode(ids, clean_up_tokenization_spaces=False)
 
     # ------------------------------------------------------------------ cache and step
-    def _new_cache(self, S):
-        lm, B = self.lm, self.batch
+    def _lanes(self, n):
+        """Lanes to run for a wave of n segments. Every integer op is per lane, so unused lanes never
+        change a real lane's tables. The CPU runs only the n real lanes; CUDA keeps the full batch (one
+        captured graph serves every wave, and torch._int_mm wants M > 16)."""
+        return n if self.device.type == "cpu" else self.batch
+
+    def _new_cache(self, S, B):
+        lm = self.lm
         shp = (B, lm.KVH, S, lm.d)
         mk = lambda: {"kq": torch.zeros(shp, dtype=torch.int16, device=self.device),  # noqa: E731
                       "rk": torch.zeros(shp[:-1] + (1,), dtype=torch.int8, device=self.device),
@@ -64,16 +70,18 @@ class IntLockstep:
                       "rv": torch.zeros(shp[:-1] + (1,), dtype=torch.int8, device=self.device)}
         return [mk() for _ in lm.layers]
 
-    def _ensure_cache(self, seg_len):
+    def _ensure_cache(self, seg_len, B=None):
+        B = self.batch if B is None else B
         if seg_len > self.cap:
             raise ValueError(f"seg_len {seg_len} > max_seg_len {self.cap}")
-        if self._cache is None or self._cache[0]["kq"].shape[2] < seg_len:
+        c = self._cache
+        if c is None or c[0]["kq"].shape[2] < seg_len or c[0]["kq"].shape[0] != B:
             self._cache = None
-            self._cache = self._new_cache(seg_len)
+            self._cache = self._new_cache(seg_len, B)
         # stale entries beyond t are never read (attention reads [:t+1]), so no reset is needed
 
     def _step_eager(self, inp, pos, t=None):
-        lm, B = self.lm, self.batch
+        lm, B = self.lm, inp.shape[0]
         h = lm.emb[inp]
         for ly, cache in zip(lm.layers, self._cache):
             h = lm.layer(h, ly, B, 1, pos, cache=cache, t0=t)
@@ -119,10 +127,11 @@ class IntLockstep:
     # ------------------------------------------------------------------ waves (as LockstepLM)
     @torch.inference_mode()
     def encode_wave(self, segs, seg_len):
-        B, n = self.batch, len(segs)
-        assert 0 < n <= B and all(0 < len(s) <= seg_len for s in segs)
+        n = len(segs)
+        assert 0 < n <= self.batch and all(0 < len(s) <= seg_len for s in segs)
+        B = self._lanes(n)
         T = max(len(s) for s in segs)
-        self._ensure_cache(seg_len)
+        self._ensure_cache(seg_len, B)
         toks = torch.full((B, T), self.start_id, dtype=torch.int64)
         for j, s in enumerate(segs):
             toks[j, :len(s)] = torch.tensor(s, dtype=torch.int64)
@@ -147,9 +156,11 @@ class IntLockstep:
 
     @torch.inference_mode()
     def decode_wave(self, words, lengths, seg_len):
-        B, n = self.batch, len(lengths)
+        n = len(lengths)
+        assert 0 < n <= self.batch
+        B = self._lanes(n)
         T = max(lengths)
-        self._ensure_cache(seg_len)
+        self._ensure_cache(seg_len, B)
         lens = torch.zeros(B, dtype=torch.int64, device=self.device)
         lens[:n] = torch.tensor(lengths, dtype=torch.int64)
         active = torch.arange(T, device=self.device)[:, None] < lens[None, :]
