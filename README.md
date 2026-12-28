@@ -1,7 +1,7 @@
 # hzip: text compression with a language model, 2.5–3x smaller than zstd
 
 [![arXiv](https://img.shields.io/badge/arXiv-2603.25526-b31b1b.svg)](https://arxiv.org/abs/2603.25526)
-[![IntelliSys 2026](https://img.shields.io/badge/IntelliSys-2026-blue.svg)](https://arxiv.org/abs/2603.25526)
+[![IntelliSys 2026](https://img.shields.io/badge/IntelliSys-2026-blue.svg)](https://doi.org/10.1007/978-3-032-32729-1_2)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![tests](https://github.com/marcarmstrong1/llm-hybrid-compressor/actions/workflows/tests.yml/badge.svg)](https://github.com/marcarmstrong1/llm-hybrid-compressor/actions/workflows/tests.yml)
@@ -25,19 +25,20 @@ so none of them can have memorized it. zstd -19 shrinks it 3.3x, and xz and brot
   file. If something can't be decoded exactly, you get an error, never different bytes.
 - **Archives that decode anywhere** (the default). An all-integer model gives the same probabilities
   bit for bit on any GPU or CPU, so an archive made on one machine decodes on another: tested across
-  A100, L4, T4, RTX 6000 Ada and x86 CPUs, and different PyTorch, CUDA and Triton versions.
+  A100, L4, T4, RTX 6000 Ada and x86 CPUs, and different PyTorch, CUDA and Triton versions. Taco and
+  TurboNacrith do this too; hzip is the densest of the three ([head to head](#portable-compressors)).
 - **Safe on any input.** Binary, logs and noise are detected and handed to zstd, so the output is never
   much bigger than zstd's.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/frontier-dark.svg">
-  <img alt="Bits per byte vs throughput on unseen December 2026 arXiv text: hzip presets sit at 0.80–0.99 bits per byte between 7 and 139 KB/s, with the portable integer presets at 0.93 and 51 KB/s and at 0.99 and 100 KB/s; ts_zip at 1.19 and 604 KB/s; the paper's v1 at 0.97 and 0.19 KB/s; brotli, xz and zstd at 2.34–2.42." src="docs/frontier-light.svg">
+  <img alt="Bits per byte vs throughput on unseen December 2026 arXiv text: hzip presets sit at 0.80–0.99 bits per byte between 7 and 139 KB/s, with the portable integer presets at 0.93 and 51 KB/s and at 0.99 and 100 KB/s; the portable TurboNacrith at 1.10 and 16 KB/s and Taco at 1.34 and 169 KB/s; ts_zip at 1.19 and 604 KB/s; the paper's v1 at 0.97 and 0.19 KB/s; brotli, xz and zstd at 2.34–2.42." src="docs/frontier-light.svg">
 </picture>
 
 ## Install
 
 ```bash
-pip install git+https://github.com/marcarmstrong1/llm-hybrid-compressor@v0.4.0   # latest release
+pip install git+https://github.com/marcarmstrong1/llm-hybrid-compressor@v0.4.1   # latest release
 ```
 
 You need Python 3.10+ and PyTorch. For useful speed you need an NVIDIA GPU (a T4 or newer); the
@@ -108,13 +109,32 @@ Bits per byte, lower is better. Everything was measured on one RTX 6000 Ada with
 | xz -9e | 3.326 | 2.386 | 3.4 MB/s |
 | zstd -19 | 3.300 | 2.415 | 3.9 MB/s |
 
-**enwik8 (100 MB of Wikipedia):** `fast` reaches **0.902 bits/byte** at 95 KB/s and round-trips byte
-for byte. Published figures for comparison: Nacrith 0.939, ts_zip 1.106 (reproduced here exactly),
-cmix ≈1.17. Every LLM has seen Wikipedia in training, so treat enwik8 as a speed and scale test.
+### Portable compressors
 
-**Where others win:** ts_zip is 4–8x faster on large files, at 16–27% larger output. Classical codecs
-are thousands of times faster and need no GPU. hzip is the tool for when size matters more than
-throughput. Full comparison, caveats and sources: [`bench/SOTA.md`](bench/SOTA.md).
+Two other LLM compressors make archives that decode identically on different hardware. Run through
+each tool's own command line on the same files and GPU (wall time, including start-up; every result
+checked byte for byte), bits per byte and then compress / decompress KB/s:
+
+| | news, Dec 2025 | arXiv, Dec 2026 | enwik8, first 1 MB | alice29 |
+|---|---:|---:|---:|---:|
+| **hzip `portable`** (Llama-3.2-1B) | **0.829** | **0.930** · 43 / 44 | **0.808** · 39 / 39 | 0.974 |
+| **hzip `portable-fast`** (Qwen2.5-0.5B) | 0.952 | 0.994 · 79 / 81 | 0.935 · 42 / 42 | 1.140 |
+| [TurboNacrith](https://github.com/robtacconelli/TurboNacrith) (SmolLM2-135M) | 1.024 | 1.096 · 65 / 16 | 0.847 · 52 / 12 | **0.960** |
+| [Taco](https://github.com/tac0mania/taco) (GPT-2) | 1.055 | 1.344 · **524 / 169** | 1.225 · 386 / 89 | 2.048 |
+
+hzip is about 15% smaller than TurboNacrith and 30% smaller than Taco on unseen arXiv text. Taco
+decompresses about 4x faster than hzip, at 45% larger output. Versions, caveats and how to rerun it:
+[`bench/portable_h2h`](bench/portable_h2h/README.md).
+
+**enwik8 (100 MB of Wikipedia):** `fast` reaches **0.902 bits/byte** at 95 KB/s and round-trips byte
+for byte. Published figures for comparison: TurboNacrith 0.898 (portable), Nacrith 0.939, ts_zip 1.106
+(reproduced here exactly), cmix ≈1.17. Every LLM has seen Wikipedia in training, so treat enwik8 as a
+speed and scale test, not a measure of compression on new text.
+
+**Where others win:** ts_zip is 4–8x faster on large files, at 16–27% larger output. Taco is the
+fastest portable compressor. TurboNacrith edges hzip on enwik8 and alice29, both of which its model
+has seen. Classical codecs are thousands of times faster and need no GPU. hzip is the tool for when
+size matters more than throughput. Full comparison, caveats and sources: [`bench/SOTA.md`](bench/SOTA.md).
 
 ## Built to be trusted with your data
 
@@ -230,24 +250,33 @@ Profiling, ablations and every measurement are in [`tasks.md`](tasks.md) and `be
 - **Young format.** The container is versioned and old versions stay readable, but this is research
   software: keep the originals of anything irreplaceable until you've verified the archive.
 
-## Roadmap
+## Project status and known gaps
 
-- Faster portable engine: attention's K/V-cache reads now dominate the step (about 8 GB per step at
-  1K tokens of context), so that is the next target.
-- Context carry across segments by default. It is built and opt-in (`hzip.compress(data, carry=128)`:
-  1.7% smaller output on large files); its cost is mostly the shorter segments it needs, 10-25% of the
-  speed depending on how the file splits into waves.
-- Llama-3.1-8B in the portable engine.
-- Portable validation on more hardware (H100, Arm, Apple): run
-  [`bench/colab_portable.ipynb`](bench/colab_portable.ipynb) and open an issue with the result.
-- A PyPI release.
+hzip is complete: the release is tested, and it is maintained for bug fixes. Bug reports, and results
+from hardware we haven't tested, are welcome as issues. These are known and not planned; pull requests
+are welcome:
+
+- **Portable speed.** Attention's K/V-cache reads dominate the step at long context (about 8 GB per step
+  at 1K tokens), so a split-K attention kernel is the next lever. Taco shows that 4x faster decoding is
+  possible with a smaller model.
+- **CPU speed.** The portable presets decode on any CPU, but at about 100–200 bytes/s (see
+  Limitations); a fast CPU path would need its own int8 kernels.
+- **Context carry.** Built and opt-in (`hzip.compress(data, carry=128)`: 1.7% smaller output on large
+  files), but not the default: the shorter segments it needs cost 10–25% of the speed.
+- **Llama-3.1-8B in the portable engine** (the `max` preset is bf16 only).
+- **Hardware coverage.** Portable archives are verified on A100, L4, T4, RTX 6000 Ada and x86 CPUs.
+  H100, Arm and Apple are untested: run [`bench/colab_portable.ipynb`](bench/colab_portable.ipynb) and
+  open an issue with the result.
+- **No PyPI package.** Install from GitHub as shown above.
 
 ---
 
 ## Research
 
 hzip v2 continues *Investigating the Fundamental Limit: A Feasibility Study of Hybrid-Neural Archival*
-(Armstrong et al., IntelliSys 2026, [arXiv:2603.25526](https://arxiv.org/abs/2603.25526)). The paper
+(Armstrong, Qiu, Vo and Mukherjee, IntelliSys 2026, LNNS vol. 2077,
+[doi:10.1007/978-3-032-32729-1_2](https://doi.org/10.1007/978-3-032-32729-1_2);
+[arXiv:2603.25526](https://arxiv.org/abs/2603.25526)). The paper
 showed LLM-based archival reaching 0.39 bits per character on alice29 and 0.75 on unseen news with
 Llama-3-8B, at about 100–200 B/s. v2 keeps that compression at hundreds of times the speed, with exact,
 checked decoding.
@@ -282,16 +311,25 @@ Code layout and invariants for contributors: [`CLAUDE.md`](CLAUDE.md).
 
 ### Citation
 
+If you use hzip, please cite the paper (GitHub's "Cite this repository" button gives the same entry):
+
 ```bibtex
-@inproceedings{armstrong2026hybridneural,
+@inproceedings{armstrong2027investigating,
+  author    = {Armstrong, Marcus and Qiu, ZiWei and Vo, Huy Q. and Mukherjee, Arjun},
   title     = {Investigating the Fundamental Limit: A Feasibility Study of Hybrid-Neural Archival},
-  author    = {Armstrong, Marcus and others},
-  booktitle = {Intelligent Systems Conference (IntelliSys)},
-  year      = {2026},
-  eprint    = {2603.25526},
-  archivePrefix = {arXiv}
+  booktitle = {Intelligent Systems and Applications: Proceedings of the 2026 Intelligent Systems Conference (IntelliSys), Volume 3},
+  editor    = {Arai, Kohei and Lorenz, Pascal},
+  series    = {Lecture Notes in Networks and Systems},
+  volume    = {2077},
+  pages     = {17--35},
+  year      = {2027},
+  publisher = {Springer Nature Switzerland},
+  doi       = {10.1007/978-3-032-32729-1_2},
+  isbn      = {978-3-032-32729-1}
 }
 ```
+
+Preprint: [arXiv:2603.25526](https://arxiv.org/abs/2603.25526).
 
 ## License
 

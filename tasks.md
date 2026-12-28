@@ -1,5 +1,12 @@
 # tasks.md: Hybrid-LLM v2 ("make it usable")
 
+> **Status (2026-12-28): closed with v0.4.1.** Decision: no follow-up paper or technical report. A
+> related-work check found bit-exact integer LLM inference already covered (BitExact LLM, SamePath,
+> DetLLM, all late 2026) and portable LLM compressors already existing (Taco, TurboNacrith). The
+> head-to-head (`bench/portable_h2h`) shows hzip as the densest portable compressor, while Taco is
+> about 4x faster to decompress. The README and the paper are the record. Open items below are kept as
+> ideas, not plans; the README's "Project status and known gaps" lists the main ones.
+
 Baseline: about 100 B/s, both directions, Llama-3-8B, batch 1.
 Goal: at least 10 KB/s decompress (100x) and at least 1 MB/s compress, with BPC on unseen news ≤ about 0.9
 (paper: 0.75).

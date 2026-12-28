@@ -1,0 +1,50 @@
+cff-version: 1.2.0
+message: "If you use hzip, please cite the paper below."
+title: "hzip: lossless text compression with a language model"
+type: software
+authors:
+  - family-names: Armstrong
+    given-names: Marcus
+version: 0.4.1
+date-released: 2026-12-28
+license: MIT
+repository-code: "https://github.com/marcarmstrong1/llm-hybrid-compressor"
+keywords:
+  - lossless compression
+  - language models
+  - arithmetic coding
+  - deterministic inference
+preferred-citation:
+  type: conference-paper
+  title: "Investigating the Fundamental Limit: A Feasibility Study of Hybrid-Neural Archival"
+  authors:
+    - family-names: Armstrong
+      given-names: Marcus
+    - family-names: Qiu
+      given-names: ZiWei
+    - family-names: Vo
+      given-names: Huy Q.
+    - family-names: Mukherjee
+      given-names: Arjun
+  collection-title: "Intelligent Systems and Applications: Proceedings of the 2026 Intelligent Systems Conference (IntelliSys), Volume 3"
+  collection-type: proceedings
+  editors:
+    - family-names: Arai
+      given-names: Kohei
+    - family-names: Lorenz
+      given-names: Pascal
+  conference:
+    name: "Intelligent Systems Conference (IntelliSys 2026)"
+  publisher:
+    name: "Springer Nature Switzerland"
+  volume: 2077
+  start: 17
+  end: 35
+  year: 2027
+  doi: "10.1007/978-3-032-32729-1_2"
+  isbn: "978-3-032-32729-1"
+  identifiers:
+    - type: doi
+      value: "10.1007/978-3-032-32729-1_2"
+    - type: other
+      value: "arXiv:2603.25526"

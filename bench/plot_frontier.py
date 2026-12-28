@@ -3,7 +3,8 @@
     python bench/plot_frontier.py
 
 Plain SVG (no plotting dependency). Points are measured results on one RTX 6000 Ada (bench/SOTA.md,
-bench/BASELINE.md); throughput is min(compress, decompress) on the full 1.38 MB file unless noted.
+bench/BASELINE.md); throughput is min(compress, decompress) on the full 1.38 MB file unless noted. Taco and TurboNacrith:
+bench/portable_h2h (their CLIs, wall time including start-up).
 """
 import math
 from pathlib import Path
@@ -16,8 +17,10 @@ POINTS = [
     ("hzip balanced (Llama-3.2-1B)", "hzip", 81, 0.930, 0, -14, "middle"),
     ("hzip fast (Qwen2.5-0.5B)", "hzip", 139, 0.994, 12, 4, "start"),
     ("hzip portable (Llama-3.2-1B, any CPU/GPU)", "hzip", 51, 0.930, -12, 4, "end"),
-    ("hzip portable-fast (Qwen2.5-0.5B, any CPU/GPU)", "hzip", 100, 0.994, 0, 24, "middle"),
+    ("hzip portable-fast (Qwen2.5-0.5B, any CPU/GPU)", "hzip", 100, 0.994, 8, 24, "start"),
     ("ts_zip (RWKV-169M)", "llm", 604, 1.185, 12, 4, "start"),
+    ("Taco (GPT-2, any CPU/GPU)", "llm", 169, 1.344, 12, 4, "start"),
+    ("TurboNacrith (SmolLM2-135M, any CPU/GPU)", "llm", 16.3, 1.096, 0, 24, "middle"),
     ("paper v1 (32 KB slice)", "llm", 0.187, 0.967, -6, 26, "start"),
     ("brotli -11", "classic", 630, 2.340, -12, 4, "end"),
     ("xz -9e", "classic", 3400, 2.386, -12, -10, "end"),

@@ -70,13 +70,15 @@ own reported timings (model load excluded, as in ours). hzip: Qwen2.5-0.5B base,
 | Invocation Bottleneck (Yan et al., arXiv 2611.05871, Nov 2026) | Qwen2.5-0.5B, B=256, H100 | Wiki 0.88, Code 0.58 bpb | MSMC+AC n=1: 81 KB/s enc / 43 KB/s dec | Lockstep B streams, GPU-side coding, **batch-invariant kernels** (encoder and decoder match across shapes). Rerun here: see above |
 | High-Throughput LLM Compression (Adams et al., arXiv 2610.17586, Oct 2026) | Qwen2.5-0.5B, A100 | text8 ratio ~7.05 (≈1.13 bpb) | ~35 KB/s compress (headline 181 KB/s); no decode figure | Inconsistent tables; determinism not addressed |
 | Nacrith (Tacconelli, arXiv 2602.19626, Feb 2026) | SmolLM2-135M + n-gram mixing | enwik8 0.939, alice29 0.918 | ~20–30 tokens/s (GTX 1050 Ti) | Same-stack determinism |
+| TurboNacrith (Tacconelli, Nacrith's successor, Dec 2026) | SmolLM2-135M, integer | enwik8 0.898 (100 MB), alice29 0.944 | 14–24 / 4–8.5 KB/s (RTX 5060) | **Portable** (integer, Vulkan/CPU). Rerun here: [`portable_h2h`](portable_h2h/README.md) |
+| Taco (Oct 2026, alpha) | GPT-2 124M, integer | alice29 2.05 | 85–129 / 26–31 KB/s (RTX 3060 laptop) | **Portable** (7 backends). Rerun here: [`portable_h2h`](portable_h2h/README.md) |
 | ts_zip (Bellard, 2024) | RWKV 169M q8 | enwik8 1.106, enwik9 1.084 | "up to 1 MB/s" (RTX 4090) | See the measurements above |
 | cmix / nncp (LTCB) | online-trained | enwik8 ≈1.17–1.19 (as cited by Nacrith) | very slow | |
 
 ## Assessment
 
-- **Density:** at equal or smaller cost, hzip is the densest measured: enwik8 0.902 (`fast`) vs 0.939
-  (Nacrith) and 1.106 (ts_zip). `balanced`/`max` go lower (0.77 / ~0.61 on enwik8 prefixes). Caveat:
+- **Density:** on enwik8, `fast` (0.902) is level with TurboNacrith (0.898, published) and ahead of
+  Nacrith (0.939) and ts_zip (1.106). `balanced`/`max` go lower (0.77 / ~0.61 on enwik8 prefixes). Caveat:
   Wikipedia is in all of these models' training data, so the **unseen** sets (news, arXiv 2026) are the
   fair comparison. On arXiv, hzip beats ts_zip by 16% (`fast`) and 22% (`balanced`). On news, `fast`
   ties ts_zip (0.943 vs 0.938) and `balanced` is 13% better.
@@ -90,7 +92,20 @@ own reported timings (model load excluded, as in ours). hzip: Qwen2.5-0.5B base,
 - **Not novel on its own:** lockstep batched streams with GPU-side coding also appear in the Nov 2026
   paper.
 
-**Paper verdict:** a follow-up is defensible if framed as (1) the Pareto frontier for practical LLM
+## Portable compressors and related work (checked 2026-12-27)
+
+Measured head to head ([`portable_h2h`](portable_h2h/README.md)): hzip `portable` is the densest
+portable compressor on unseen text (arXiv 0.930 vs TurboNacrith 1.096 and Taco 1.344), and Taco decodes
+about 4x faster (169 vs 44 KB/s). Bit-exact integer LLM inference across hardware is itself established
+work: Ballé et al. (ICLR 2019, integer networks for compression), BitExact LLM (arXiv 2612.14014, int8
+limbs and power-of-two scales, close to hzint-1), SamePath (arXiv 2612.11575, NVIDIA and AMD), DetLLM
+(NeurIPS 2026 workshop) and tritify (arXiv 2611.13730).
+
+**Final decision (2026-12-28):** no follow-up paper or technical report. The systems idea is covered by
+the work above, and the codec result (densest portable compressor, not the fastest) is documented here
+and in the README.
+
+**Earlier paper verdict (superseded):** a follow-up is defensible if framed as (1) the Pareto frontier for practical LLM
 archival (the fastest transformer AC system measured; `balanced`/`max` denser than ts_zip on every
   file, `fast` on all but the 14.5 KB news file); (2) a determinism
 and integrity study, with the free rANS end-state check, the hidden global-flag and CUDA-graph
